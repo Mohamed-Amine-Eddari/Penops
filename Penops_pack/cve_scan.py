@@ -6,23 +6,18 @@ Description: Module d'intégration (Chef d'orchestre).
              2. Identifie les services
              3. Cherche les vulnérabilités connues (via CVESearcher)
              Fait partie du framework Penops.
-Auteur: TonNom
-Version: 1.0
+Auteur: Haitam El kazbari & Mohamed Amine Eddari
 """
 
 import sys
 import os
 import time
 
-# --- IMPORTATION UNIVERSELLE (CRITIQUE) ---
-# Permet d'importer les modules voisins (port_scanner, cve_search, tool_style)
-# quel que soit le nom du dossier parent ou l'endroit d'où le script est lancé.
 try:
     current_folder = os.path.dirname(os.path.abspath(__file__))
     if current_folder not in sys.path:
         sys.path.append(current_folder)
         
-    # Importation des modules créés précédemment
     from tool_style import ToolStyle
     from port_scanner import PortScanner
     from cve_search import CVESearcher
@@ -39,7 +34,6 @@ class VulnScanner:
     """
 
     def __init__(self):
-        # Initialisation des composants
         self.style = ToolStyle()
         self.port_scanner = PortScanner()
         self.cve_searcher = CVESearcher()
@@ -52,11 +46,11 @@ class VulnScanner:
         if not service_name or service_name == "Inconnu":
             return None
             
-        # Si le nom est simple (ex: "ssh", "ftp"), on le garde tel quel
+        # Si le nom est simple (ex: "ssh", "ftp"), on le garde tel quel est 
         if len(service_name.split()) == 1:
             return service_name
             
-        # Sinon, on prend les 2 premiers mots pour avoir un mot-clé pertinent
+        # Sinon, on prend les 2 premiers mots pour avoir un mot-clé plus pertinent
         # Ceci est une heuristique simple pour l'exemple
         words = service_name.split()
         return " ".join(words[:2])
@@ -179,4 +173,5 @@ if __name__ == "__main__":
             scanner.style.notify_error("IP manquante.")
             
     except KeyboardInterrupt:
+
         print("\n[!] Arrêt par l'utilisateur.")
