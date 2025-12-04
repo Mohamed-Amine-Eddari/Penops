@@ -6,7 +6,6 @@ import sys
 import os
 import scapy.all as scapy
 
-# --- IMPORTATION UNIVERSELLE ---
 try:
     current_folder = os.path.dirname(os.path.abspath(__file__))
     if current_folder not in sys.path:
@@ -53,4 +52,5 @@ class NetworkScanner:
 
 if __name__ == "__main__":
     scanner = NetworkScanner()
+
     # Test simple
