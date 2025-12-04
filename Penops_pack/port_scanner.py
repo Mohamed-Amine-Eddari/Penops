@@ -4,8 +4,7 @@
 Module: port_scanner.py
 Description: Scanne les ports ouverts sur une cible donnée en utilisant le multi-threading.
              Fait partie du framework Penops.
-Auteur: TonNom
-Version: 1.0
+Auteur: El kazbari Haitam & Mohamed Amine Eddari
 """
 
 import sys
@@ -14,8 +13,6 @@ import socket
 import concurrent.futures
 from datetime import datetime
 
-# --- IMPORTATION UNIVERSELLE (Logique robuste) ---
-# Cette méthode permet de trouver tool_style.py peu importe le nom du dossier
 try:
     current_folder = os.path.dirname(os.path.abspath(__file__))
     if current_folder not in sys.path:
@@ -131,4 +128,5 @@ if __name__ == "__main__":
             scanner.style.notify_error("Aucune IP fournie.")
             
     except KeyboardInterrupt:
+
         print("\n[!] Scan interrompu par l'utilisateur.")
