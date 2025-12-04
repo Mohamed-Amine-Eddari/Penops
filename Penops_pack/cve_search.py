@@ -4,8 +4,7 @@ Module: cve_search.py
 Description: Moteur de recherche de vulnérabilités (CVE) utilisant l'API publique de CIRCL.
              Permet de trouver des failles par ID ou par nom de produit.
              Fait partie du framework Penops.
-Auteur: TonNom
-Version: 1.0
+Auteur: Haitam El kazbari & Mohamed Amine Eddari 
 """
 
 import sys
@@ -20,7 +19,7 @@ except ImportError:
     print("[-] Veuillez l'installer avec : pip install requests")
     sys.exit(1)
 
-# --- IMPORTATION UNIVERSELLE (Logique robuste) ---
+# --- IMPORTATION UNIVERSELLE ---
 try:
     current_folder = os.path.dirname(os.path.abspath(__file__))
     if current_folder not in sys.path:
@@ -166,4 +165,5 @@ if __name__ == "__main__":
                 searcher.style.notify_warning("Choix invalide.")
                 
     except KeyboardInterrupt:
+
         print("\n[!] Arrêt par l'utilisateur.")
