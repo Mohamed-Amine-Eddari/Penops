@@ -5,8 +5,7 @@ Module: passpwnd.py
 Description: Vérifie si un mot de passe a été compromis dans une fuite de données (Data Breach).
              Utilise l'API 'Have I Been Pwned' via la méthode k-Anonymity.
              SÉCURITÉ : Le mot de passe en clair ne quitte JAMAIS cet ordinateur.
-Auteur: TonNom
-Version: 1.0
+Auteur: Haitam El kazbari
 """
 
 import sys
@@ -21,7 +20,6 @@ except ImportError:
     print("[-] Veuillez l'installer avec : pip install requests")
     sys.exit(1)
 
-# --- IMPORTATION UNIVERSELLE (Logique robuste) ---
 try:
     current_folder = os.path.dirname(os.path.abspath(__file__))
     if current_folder not in sys.path:
@@ -125,4 +123,5 @@ if __name__ == "__main__":
             checker.style.notify_error("Mot de passe vide.")
             
     except KeyboardInterrupt:
+
         print("\n[!] Arrêt par l'utilisateur.")
