@@ -5,8 +5,7 @@ Description: Outil de cassage de mots de passe par dictionnaire (Brute-force).
              Supporte MD5, SHA1, SHA256.
              Optimisé pour les gros fichiers (lecture ligne par ligne).
              Fait partie du framework Penops.
-Auteur: TonNom
-Version: 1.0
+Auteur: El kazbari Haitam & Mohamed Amine Eddari
 """
 
 import sys
@@ -14,7 +13,7 @@ import os
 import hashlib
 import time
 
-# --- IMPORTATION UNIVERSELLE (Logique robuste) ---
+# --- IMPORTATION UNIVERSELLE ---
 try:
     current_folder = os.path.dirname(os.path.abspath(__file__))
     if current_folder not in sys.path:
@@ -157,4 +156,5 @@ if __name__ == "__main__":
             cracker.style.notify_error("Hash manquant.")
 
     except KeyboardInterrupt:
+
         print("\n[!] Arrêt par l'utilisateur.")
