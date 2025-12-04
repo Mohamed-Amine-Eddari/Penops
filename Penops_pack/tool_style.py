@@ -1,12 +1,10 @@
-# -*- coding: utf-8 -*-
 
 """
 Module: tool_style.py
 Description: Ce module gère l'aspect esthétique et le formatage des logs
              pour le framework de pentesting Penops.
              Fait partie du package PenOps_pack.
-Auteur: TonNom
-Version: 1.0
+Auteur: El mazbari Haitam & Amine Eddari
 """
 
 import sys
@@ -72,4 +70,5 @@ class ToolStyle:
 if __name__ == "__main__":
     style = ToolStyle()
     style.print_banner()
+
     style.notify_info("Test du module PenOps_pack/tool_style.py")
