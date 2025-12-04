@@ -2,8 +2,7 @@
 """
 Fichier: main.py
 Description: Point d'entrée principal (CLI) du framework Penops.
-             Version Corrigée : Fonctionne dans un dossier unique ("Flat layout").
-Auteur: TonNom
+Auteur: Haitam El kazbari & Mohamed Amine Eddari
 Version: 3.1 (Fixed)
 """
 
@@ -12,7 +11,7 @@ import os
 import time
 
 # =============================================================================
-# 1. GESTION DES IMPORTS (SIMPLIFIÉE)
+# 1. GESTION DES IMPORTS
 # =============================================================================
 # On ajoute le dossier courant au chemin système pour que Python trouve les fichiers.
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -79,12 +78,10 @@ class PenopsShell:
 
     def menu_shodan(self):
         print("\n--- [3] OSINT SHODAN ---")
-        # Correction : ShodanScanner gère l'auth en interne ou via authenticate()
         scanner = ShodanScanner()
         if scanner.authenticate():
             target = input("Entrez l'IP cible > ").strip()
             if target:
-                # Correction : La méthode s'appelle scan_ip, pas scan_host
                 scanner.scan_ip(target)
         self.pause()
 
@@ -165,7 +162,7 @@ class PenopsShell:
             print("  [6]  VULN  - Recherche CVE (Base de données)")
             print("  [7]  VULN  - Scan Automatique (Ports + CVE)")
             print("  [8]  CRACK - Hash Cracker (Dictionnaire)")
-            print("  [99] Quitter")
+            print("  [0] Quitter")
             print("-" * 50)
             
             try:
@@ -191,4 +188,5 @@ class PenopsShell:
 
 if __name__ == "__main__":
     app = PenopsShell()
+
     app.run()
