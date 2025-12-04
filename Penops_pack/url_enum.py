@@ -1,12 +1,10 @@
-# -*- coding: utf-8 -*-
 
 """
 Module: url_enum.py
 Description: Scanner de répertoires web (Directory Buster).
              Cherche des fichiers et dossiers cachés sur un site web.
              Fait partie du framework Penops.
-Auteur: TonNom
-Version: 1.0
+Auteur: El kazbari Haitam
 """
 
 import sys
@@ -21,7 +19,6 @@ except ImportError:
     print("[-] Veuillez l'installer avec : pip install requests")
     sys.exit(1)
 
-# --- IMPORTATION UNIVERSELLE (Logique robuste) ---
 try:
     current_folder = os.path.dirname(os.path.abspath(__file__))
     if current_folder not in sys.path:
@@ -38,7 +35,6 @@ class UrlEnum:
 
     def __init__(self):
         self.style = ToolStyle()
-        # Headers pour ressembler à un navigateur ou un outil pro
         self.headers = {
             "User-Agent": "Penops/1.0 (Educational Pentest Framework)"
         }
@@ -173,4 +169,5 @@ if __name__ == "__main__":
             scanner.style.notify_error("URL manquante.")
             
     except KeyboardInterrupt:
+
         print("\n[!] Arrêt par l'utilisateur.")
