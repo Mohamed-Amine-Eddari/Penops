@@ -6,8 +6,7 @@ Description: Module OSINT connectant le framework à l'API Shodan.
              
              Note : Ce module interroge les serveurs de Shodan, pas la cible directement.
              C'est donc plus discret qu'un scan Nmap classique.
-             
-Auteur : MOHAMED AMINE EDDARI & HAITAM EL KAZBARI
+          
 """
 import shodan 
 import sys
@@ -110,4 +109,5 @@ class ShodanScanner:
                 break
             
             if target:
+
                 self.scan_ip(target)
