@@ -9,7 +9,6 @@ Description: Scanner de répertoires web (Directory Buster).
              2. On ajoute des noms de dossiers (ex: /admin, /login, /backup)
              3. On regarde le code de réponse HTTP (200 = Trouvé, 403 = Interdit, 404 = Inconnu)
              
-Auteur:  MOHAMED AMINE EDDARI & HAITAM EL KAZBARI
 """
 
 import sys
@@ -176,4 +175,5 @@ if __name__ == "__main__":
             scanner.style.notify_error("URL manquante.")
             
     except KeyboardInterrupt:
+
         print("\n[!] Arrêt par l'utilisateur.")
