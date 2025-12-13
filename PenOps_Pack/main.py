@@ -3,7 +3,6 @@ Fichier: main.py
 Description: Point d'entrée principal (CLI - Command Line Interface) du framework Penops.
              Ce fichier agit comme un "Menu Principal" : il ne fait pas les scans lui-même,
              mais il appelle les modules spécialisés (scanners, crackers, etc.) selon le choix de l'utilisateur.
-Auteur:  MOHAMED AMINE EDDARI & HAITAM EL KAZBARI
 """
 
 import sys      # Interaction avec l'interpréteur (chemins, sortie du programme)
@@ -234,4 +233,5 @@ class PenopsShell:
 # ou s'il est importé par un autre script (ce qui ne devrait pas arriver ici).
 if __name__ == "__main__":
     app = PenopsShell() # Création de l'application
+
     app.run()           # Lancement de la boucle principale
