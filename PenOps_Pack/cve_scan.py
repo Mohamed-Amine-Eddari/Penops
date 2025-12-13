@@ -6,7 +6,6 @@ Description: Module "Chef d'orchestre" (Orchestrator) du framework Penops.
              2. Il nettoie les noms des services trouvés.
              3. Il lance CVESearcher pour trouver les failles associées.
              4. Il compile un rapport final lisible.
-Auteur: MOHAMED AMINE EDDARI & HAITAM EL KAZBARI
 """
 
 import sys
@@ -178,4 +177,5 @@ if __name__ == "__main__":
             scanner.style.notify_error("IP manquante.")
             
     except KeyboardInterrupt:
+
         print("\n[!] Arrêt par l'utilisateur.")
