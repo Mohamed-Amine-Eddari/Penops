@@ -10,8 +10,6 @@ Description: Vérifie si un mot de passe a été compromis dans une fuite de don
              4. Le script cherche le reste de votre hash dans cette liste, localement.
              
              C'est mathématiquement impossible pour le serveur de connaître votre mot de passe.
-
-Auteur:  MOHAMED AMINE EDDARI & HAITAM EL KAZBARI
 """
 
 import sys
@@ -128,4 +126,5 @@ if __name__ == "__main__":
             checker.style.notify_error("Mot de passe vide.")
             
     except KeyboardInterrupt:
+
         print("\n[!] Arrêt par l'utilisateur.")
