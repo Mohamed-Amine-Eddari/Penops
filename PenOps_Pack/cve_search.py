@@ -5,7 +5,6 @@ Description: Moteur de recherche de vulnérabilités (CVE) connecté à l'API pu
              1. Il interroge la base de données distante.
              2. Il récupère les failles au format JSON.
              3. Il filtre et met en forme les résultats pour l'affichage.
-Auteur: MOHAMED AMINE EDDARI & HAITAM EL KAZBARI
 """
 
 import sys
@@ -159,4 +158,5 @@ if __name__ == "__main__":
                 searcher.style.notify_warning("Choix invalide.")
                 
     except KeyboardInterrupt:
+
         print("\n[!] Arrêt par l'utilisateur.")
