@@ -3,7 +3,6 @@ Module: tool_style.py
 Description: Module de gestion de l'interface utilisateur (UI) en ligne de commande.
              Il s'occupe de tout ce qui est "cosmétique" : couleurs, bannières, formatage.
              L'objectif est d'avoir un affichage uniforme et professionnel dans tout le framework.
-Auteur:  MOHAMED AMINE EDDARI & HAITAM EL KAZBARI
 """
 
 import sys
@@ -49,7 +48,6 @@ class ToolStyle:
         print(Fore.CYAN + Style.BRIGHT + banner)
         
         print(Fore.WHITE + "      --==[ Penops Framework ]==--")
-        print(Fore.WHITE + "      --==[ Created by : MOHAMED AMINE EDDARI & HAITAM EL KAZBARI  ]==--")
         print("\n" + "="*50 + "\n")
 
     def notify_success(self, message):
@@ -88,4 +86,5 @@ if __name__ == "__main__":
     style.notify_info("Ceci est une info (Bleu)")
     style.notify_success("Ceci est un succès (Vert)")
     style.notify_warning("Ceci est un avertissement (Jaune)")
+
     style.notify_error("Ceci est une erreur (Rouge)")
