@@ -5,7 +5,6 @@ Description: Scanneur de ports TCP ultra-rapide utilisant le Multi-threading.
              ce script lance 100 "ouvriers" (threads) en parallèle pour tester 
              les connexions simultanément.
              
-Auteur:  MOHAMED AMINE EDDARI & HAITAM EL KAZBARI
 """
 
 import sys
@@ -150,4 +149,5 @@ if __name__ == "__main__":
             scanner.style.notify_error("Aucune IP fournie.")
             
     except KeyboardInterrupt:
+
         print("\n[!] Scan interrompu par l'utilisateur.")
