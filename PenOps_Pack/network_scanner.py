@@ -7,8 +7,7 @@ Description: Module de découverte réseau utilisant le protocole ARP.
              1. On crée un paquet ARP qui demande "Qui possède l'IP X.X.X.X ?".
              2. On l'envoie à tout le monde (Broadcast).
              3. La machine concernée répond avec son adresse MAC.
-             
-Auteur: MOHAMED AMINE EDDARI & HAITAM EL KAZBARI
+            
 """
 import sys
 import os
@@ -92,4 +91,5 @@ class NetworkScanner:
 if __name__ == "__main__":
     scanner = NetworkScanner()
     # Pour tester, on peut décommenter la ligne suivante :
+
     # scanner.scan("192.168.1.1/24")
