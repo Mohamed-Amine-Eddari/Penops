@@ -3,7 +3,6 @@ Module: hashcracker.py
 Description: Outil de cassage de mots de passe par dictionnaire (Brute-force).
              Supporte les algorithmes : MD5, SHA1, SHA256.
              Fait partie du framework Penops.
-Auteur:  MOHAMED AMINE EDDARI & HAITAM EL KAZBARI
 """
 
 import sys      # Interaction système (pour afficher la progression et gérer la sortie)
@@ -170,4 +169,5 @@ if __name__ == "__main__":
             cracker.style.notify_error("Hash manquant.")
 
     except KeyboardInterrupt:
+
         print("\n[!] Arrêt par l'utilisateur.")
