@@ -3,107 +3,141 @@ Module: cve_scan.py
 Description: Module "Chef d'orchestre" (Orchestrator) du framework Penops.
              Son rôle est de coordonner les autres outils :
              1. Il lance PortScanner pour cartographier les portes ouvertes.
-             2. Il nettoie les noms des services trouvés.
-             3. Il lance CVESearcher pour trouver les failles associées.
-             4. Il compile un rapport final lisible.
+             2. Il interroge CVESearcher pour trouver les failles associées via les bannières.
+             3. Il compile un rapport final lisible.
 """
 
 import sys
 import os
 import time
-from tool_style import ToolStyle      # Pour l'affichage (couleurs, bannières)
-from port_scanner import PortScanner  # L'expert en réseau (trouve les ports)
-from cve_search import CVESearcher    # L'expert en vulnérabilités (interroge l'API)
+import socket  # Importation de la bibliothèque standard pour la résolution DNS (Hostname -> IP)
+from tool_style import ToolStyle      # Pour l'affichage stylisé (couleurs, notifications)
+from port_scanner import PortScanner  # Le module gérant le scan réseau (Scapy/TCP)
+from cve_search import CVESearcher    # Le moteur de recherche NVD v2 (API NIST)
 
 class VulnScanner:
     """
-    Classe principale d'orchestration.
-    Elle centralise l'intelligence de l'outil en reliant le réseau à la base de connaissances (CVE).
+    Classe "Orchestrateur" de Penops.
+    Sa mission est de faire le lien entre la reconnaissance réseau (PortScanner)
+    et la base de connaissances des vulnérabilités (CVESearcher).
     """
 
-    def __init__(self):
-        # On initialise (prépare) les outils dont on aura besoin
+    def __init__(self, api_key=None):
+        """
+        Initialisation de l'outil.
+        Prépare les instances des sous-modules et le style visuel.
+        """
         self.style = ToolStyle()
         self.port_scanner = PortScanner()
-        self.cve_searcher = CVESearcher()
+        # On passe la clé API optionnelle au moteur de recherche
+        self.cve_searcher = CVESearcher(api_key=api_key)
 
-    def _clean_service_name(self, service_name):
+    def resolve_target(self, target):
         """
-        [Fonction Utilitaire]
-        Nettoie le nom d'un service pour optimiser la recherche de failles.
-        
-        Pourquoi ?
-        Si le scanneur trouve "Apache httpd 2.4.49 (Ubuntu)", chercher cette phrase exacte
-        dans la base CVE risque de donner 0 résultat car c'est trop précis.
-        Cette fonction le transforme en "Apache 2.4" pour maximiser les résultats.
+        [NOUVELLE MÉTHODE] : Nettoyage et Résolution DNS.
+        Permet à l'utilisateur de saisir 'http://site.com/' ou 'site.com' 
+        et de le transformer en adresse IP exploitable par les outils de scan.
         """
-        # Si le service est inconnu, inutile de traiter
-        if not service_name or service_name == "Inconnu":
+        # --- ÉTAPE A : NETTOYAGE DE LA CHAÎNE ---
+        # On retire les protocoles Web classiques si présents
+        target = target.replace("http://", "").replace("https://", "")
+        # On retire le slash final s'il existe (ex: 'site.com/' -> 'site.com')
+        target = target.rstrip("/")
+        # On retire les éventuels espaces parasites
+        target = target.strip()
+        # Si l'utilisateur n'a rien saisi après nettoyage, on s'arrête
+        if not target:
             return None
-            
-        # Si le nom est déjà court (ex: "ssh", "ftp"), on le garde tel quel
-        if len(service_name.split()) == 1:
-            return service_name
-            
-        # Sinon, on garde uniquement les 2 premiers mots (Heuristique simple)
-        words = service_name.split()
-        return " ".join(words[:2])
 
-    def analyze_target(self, target_ip):
+        # --- ÉTAPE A.2 : ISOLATION DU HOSTNAME ---
+        # gethostbyname() n'accepte pas les ports ni les chemins.
+        # On coupe sur ':' (port) et '/' (chemin) pour isoler le hostname pur.
+        # ex: "pentest-ground.com:7001/console" → "pentest-ground.com"
+        hostname = target.split(':')[0].split('/')[0]
+
+        # --- ÉTAPE B : RÉSOLUTION DNS ---
+        try:
+            # socket.gethostbyname() interroge les serveurs DNS pour trouver l'IP
+            # Si 'target' est déjà une IP, il la renvoie telle quelle sans erreur.
+            ip = socket.gethostbyname(hostname)
+            # Si le nom résolu est différent de la saisie, on informe l'utilisateur
+            if ip != hostname:
+                self.style.notify_info(f"Résolution DNS effectuée : {hostname} -> {ip}")
+            return ip
+        except socket.gaierror:
+            # Erreur levée si le domaine n'existe pas ou s'il n'y a pas d'internet
+            self.style.notify_error(f"Impossible de résoudre le domaine : '{hostname}'")
+            return None
+        except Exception as e:
+            self.style.notify_error(f"Erreur imprévue lors de la résolution DNS : {e}")
+            return None
+
+    def analyze_target(self, target_input):
         """
-        [Cœur du Programme]
-        Exécute la séquence complète d'analyse sur une cible.
-        Retourne : Une liste (rapport) contenant les ports, services et failles trouvées.
+        [CŒUR DU PROGRAMME] : Cycle complet d'analyse de vulnérabilité.
+        Prend une saisie utilisateur brute, la nettoie, scanne les ports, 
+        identifie les services et cherche les failles de sécurité.
         """
-        self.style.notify_info(f"Démarrage de l'analyse complète sur {target_ip}...")
+        # --- ÉTAPE 0 : PRÉPARATION ET RÉSOLUTION ---
+        # Avant de scanner, on transforme le hostname (ex: vulnweb.com) en IP (ex: 44.228.x.x)
+        target_ip = self.resolve_target(target_input)
         
-        # --- ÉTAPE 1 : RECONNAISSANCE (Scan de ports) ---
-        self.style.notify_info("étape 1/2 : Scan des ports (1-1024)...")
-        
-        # On définit la plage de ports à scanner (ici les plus courants)
-        ports_to_scan = range(1, 1025)
-        # On délègue le travail difficile au module PortScanner
-        open_ports = self.port_scanner.scan(target_ip, ports_to_scan)
-        
-        # Si aucun port n'est ouvert, on arrête tout ici pour gagner du temps
-        if not open_ports:
-            self.style.notify_warning("Aucun port ouvert trouvé. Analyse CVE annulée.")
+        # Si la résolution a échoué (domaine invalide), on annule tout le scan
+        if not target_ip:
+            self.style.notify_error("Annulation du scan : cible invalide.")
             return []
 
-        self.style.notify_success(f"{len(open_ports)} port(s) ouvert(s) trouvé(s).")
+        self.style.notify_info(f"Démarrage de l'analyse complète sur {target_ip}...")
         
-        # --- ÉTAPE 2 : INTELLIGENCE (Recherche de CVE) ---
-        self.style.notify_info("étape 2/2 : Recherche de vulnérabilités (CVE)...")
+        # --- ÉTAPE 1 : RECONNAISSANCE RÉSEAU ---
+        self.style.notify_info("Étape 1/2 : Cartographie des ports ouverts (1-1024)...")
         
-        vuln_report = [] # Liste qui contiendra notre rapport final
+        # Définition de la plage de ports (ici les 1024 premiers ports système)
+        ports_to_scan = range(1, 1025)
+        
+        # Appel au module PortScanner pour détecter les portes d'entrée ouvertes
+        open_ports = self.port_scanner.scan(target_ip, ports_to_scan)
+        
+        # Sécurité : Si aucun port n'est ouvert, inutile de perdre du temps avec l'API NVD
+        if not open_ports:
+            self.style.notify_warning("Aucun port ouvert n'a été détecté. Analyse terminée.")
+            return []
 
-        # On boucle sur chaque port ouvert trouvé
+        self.style.notify_success(f"Succès : {len(open_ports)} port(s) ouvert(s) identifié(s).")
+        
+        # --- ÉTAPE 2 : INTELLIGENCE (ANALYSE CVE) ---
+        self.style.notify_info("Étape 2/2 : Recherche des failles dans la base NVD du NIST...")
+        
+        vuln_report = [] # Contiendra les résultats compilés (Port + Service + CVE)
+
+        # On parcourt chaque port détecté pour analyser son service
         for port_info in open_ports:
             port = port_info['port']
-            service_raw = port_info['service'] # Nom brut (ex: "vsftpd 2.3.4")
-            
-            # Nettoyage du nom pour la recherche (ex: "vsftpd 2.3")
-            search_term = self._clean_service_name(service_raw)
+            # service_raw contient la "bannière" (ex: "Apache/2.4.49 (Ubuntu)")
+            service_raw = port_info['service'] 
             
             cves_found = []
-            if search_term and search_term != "Inconnu":
-                print(f"   -> Analyse du service sur le port {port} ('{search_term}')...")
-                # On interroge l'API via le module CVESearcher
-                cves_found = self.cve_searcher.search_by_product(search_term)
-            else:
-                print(f"   -> Port {port} : Service générique ou inconnu, ignoré.")
 
-            # On compile les infos dans un dictionnaire propre
+            # On délègue entièrement à CVESearcher — il gère le nettoyage,
+            # le filtrage des bannières inexploitables, et la requête NVD.
+            if service_raw:
+                print(f"   [*] Analyse du service sur le port {port} ('{service_raw}')...")
+                cves_found = self.cve_searcher.search_from_banner(service_raw)
+                if not cves_found:
+                    print(f"   [!] Port {port} : bannière non exploitable ou aucune CVE trouvée.")
+            else:
+                print(f"   [!] Port {port} : bannière vide, ignoré.")
+
+            # On regroupe toutes les informations dans une structure de données propre
             entry = {
                 "port": port,
                 "service": service_raw,
-                "search_term": search_term,
-                "cves": cves_found # La liste brute des failles renvoyée par l'API
+                "cves": cves_found
             }
             vuln_report.append(entry)
-            
-            # IMPORTANT : Petite pause (0.5s) pour éviter d'être banni par l'API (Rate Limiting)
-            time.sleep(0.5)
+
+            # NOTE : Le rate-limiting (pause de 6s) est exécuté PAR CVESearcher._make_request()
+            # On ne rajoute donc pas de time.sleep() ici pour ne pas ralentir inutilement.
 
         return vuln_report
 
@@ -113,7 +147,7 @@ class VulnScanner:
         Met en évidence les dangers critiques.
         """
         print("\n" + "="*60)
-        print(" RAPPORT D'ANALYSE DE VULNÉRABILITÉS")
+        print(" RAPPORT D'ANALYSE DE VULNÉRABILITÉS (NVD v2)")
         print("="*60)
         
         if not report:
@@ -133,11 +167,7 @@ class VulnScanner:
                 # Analyse de gravité : On compte les failles critiques (Score >= 9.0)
                 critical_count = 0
                 for cve in cves:
-                    try:
-                        # Conversion sécurisée du score en nombre
-                        score = float(cve.get('cvss', 0))
-                    except:
-                        score = 0
+                    score = self.cve_searcher.get_cvss_score(cve)
                     if score >= 9.0:
                         critical_count += 1
                 
@@ -151,8 +181,8 @@ class VulnScanner:
                 print("   Détails (Top 3) :")
                 for cve in cves[:3]:
                     cve_id = cve.get('id')
-                    cvss = cve.get('cvss', 'N/A')
-                    summary = cve.get('summary', '')[:100] + "..." # On coupe la description si trop longue
+                    cvss = self.cve_searcher.get_cvss_score(cve)
+                    summary = self.cve_searcher.get_summary(cve)[:100] + "..."
                     print(f"   - {cve_id} (CVSS: {cvss}) : {summary}")
         
         print("\n" + "="*60 + "\n")
@@ -160,13 +190,14 @@ class VulnScanner:
 # --- Zone de Test (Point d'entrée) ---
 if __name__ == "__main__":
     try:
-        scanner = VulnScanner()
+        # On peut passer None ou une clé API ici
+        scanner = VulnScanner(api_key=None)
         print("\n--- TEST : Scanner de Vulnérabilités Automatisé (Penops) ---")
         
         target_ip = input("Entrez l'IP cible à analyser : ").strip()
         
         if target_ip:
-            print("\n[!] L'analyse prend du temps (Scan ports + Requêtes API multiples).")
+            print(f"\n[!] Note : Sans clé API NVD, une pause de 6s est effectuée entre chaque service.")
             input("Appuyez sur ENTRÉE pour commencer...")
             
             # 1. Lancement de l'analyse
@@ -177,5 +208,4 @@ if __name__ == "__main__":
             scanner.style.notify_error("IP manquante.")
             
     except KeyboardInterrupt:
-
         print("\n[!] Arrêt par l'utilisateur.")
