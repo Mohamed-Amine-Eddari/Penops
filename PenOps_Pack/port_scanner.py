@@ -1,153 +1,250 @@
 """
 Module: port_scanner.py
-Description: Scanneur de ports TCP ultra-rapide utilisant le Multi-threading.
-             Au lieu de tester les ports un par un (ce qui prendrait des heures),
-             ce script lance 100 "ouvriers" (threads) en parallèle pour tester 
-             les connexions simultanément.
-             
+Description: Scanneur de ports TCP multi-threadé avec banner grabbing.
+
+REFACTOR v2:
+  - Ajout du banner grabbing (sondes HTTP/SMTP/FTP/SSH) pour extraire
+    les versions réelles des services — INDISPENSABLE pour VulnScanner.
+  - Extraction regex des couples (produit, version) : "Apache/2.4.41" → "Apache 2.4.41"
+  - Signature display_results() corrigée pour accepter un paramètre 'target'.
+  - Résolution DNS une seule fois (pas à chaque port).
+  - Gestion propre des exceptions (plus de bare except).
 """
 
-import sys
-import os
-import socket               # La base de la communication réseau (création de connexions)
-import concurrent.futures   # Pour gérer le Multi-threading (tâches parallèles)
-from datetime import datetime # Pour chronométrer la durée du scan
+import re
+import socket
+import concurrent.futures
+from datetime import datetime
+from typing import List, Dict, Optional, Iterable
 from tool_style import ToolStyle
 
+
+# Sondes par port : certaines services parlent en premier (SSH/FTP),
+# d'autres attendent une requête (HTTP).
+PROBES: Dict[int, bytes] = {
+    21:   b"",                           # FTP envoie sa bannière à la connexion
+    22:   b"",                           # SSH envoie sa bannière à la connexion
+    23:   b"",                           # Telnet
+    25:   b"EHLO penops\r\n",            # SMTP
+    80:   b"HEAD / HTTP/1.0\r\n\r\n",
+    110:  b"",                           # POP3
+    143:  b"",                           # IMAP
+    443:  b"HEAD / HTTP/1.0\r\n\r\n",
+    8080: b"HEAD / HTTP/1.0\r\n\r\n",
+    8443: b"HEAD / HTTP/1.0\r\n\r\n",
+}
+
+# Patterns pour extraire produit + version depuis une bannière.
+# Ordre important : les plus spécifiques en premier.
+VERSION_PATTERNS = [
+    (r"(Apache)[\s/]([\d.]+)",              "Apache"),
+    (r"(nginx)[\s/]([\d.]+)",               "nginx"),
+    (r"(Microsoft-IIS)[\s/]([\d.]+)",       "IIS"),
+    (r"(OpenSSH)[_\s]([\d.]+[a-z]?\d*)",    "OpenSSH"),
+    (r"(vsftpd)\s([\d.]+)",                 "vsftpd"),
+    (r"(ProFTPD)\s([\d.]+)",                "ProFTPD"),
+    (r"(Exim)\s([\d.]+)",                   "Exim"),
+    (r"(Postfix)",                          "Postfix"),
+    (r"(Dovecot)",                          "Dovecot"),
+]
+
+
 class PortScanner:
-    """
-    Classe responsable du scan de ports.
-    Elle simule une connexion TCP classique (Handshake SYN) pour voir si un port répond.
-    """
+    """Scanner TCP connect() multi-threadé avec banner grabbing."""
 
-    def __init__(self):
-        self.style = ToolStyle()
-        # --- RÉGLAGE CRITIQUE : LE TIMEOUT ---
-        # 0.5 seconde. C'est le temps maximum qu'on attend pour une réponse.
-        # Si le port ne répond pas en 0.5s, on considère qu'il est fermé ou filtré.
-        # Plus ce chiffre est bas, plus le scan est rapide, mais on risque de rater des ports si le réseau est lent.
-        self.socket_timeout = 0.5
-
-    def scan_port(self, ip, port):
+    def __init__(self, timeout: float = 0.5, threads: int = 100,
+                 banner_timeout: float = 1.0) -> None:
         """
-        [Unité de travail]
-        Tente de se connecter à un SEUL port.
-        Cette fonction sera exécutée des centaines de fois par les threads.
+        Args:
+            timeout        : Timeout de connexion TCP (0.5s par défaut, rapide sur LAN)
+            threads        : Workers parallèles (100 = équilibre débit/stabilité)
+            banner_timeout : Temps d'attente de la bannière après connexion
+        """
+        self.style = ToolStyle()
+        self.timeout = timeout
+        self.threads = threads
+        self.banner_timeout = banner_timeout
+
+    # ─────────────────────────────────────────────
+    # BANNER GRABBING
+    # ─────────────────────────────────────────────
+
+    def _grab_banner(self, sock: socket.socket, port: int) -> str:
+        """
+        Récupère la bannière d'un service après connexion TCP réussie.
+
+        Stratégie :
+          1. Sonde spécifique au port si connue (SSH/FTP/HTTP/SMTP...)
+          2. Si rien reçu → fallback HTTP (couvre les ports non-standards 3000, 8000, 8888...)
         """
         try:
-            # 1. Création du point de connexion (Socket)
-            # AF_INET     = On utilise IPv4 (ex: 192.168.1.1)
-            # SOCK_STREAM = On utilise le protocole TCP (fiable, connecté)
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            
-            # On applique notre limite de temps (0.5s)
-            sock.settimeout(self.socket_timeout)
-            
-            # 2. Tentative de connexion
-            # connect_ex() est mieux que connect() ici car elle ne plante pas le script
-            # si ça échoue. Elle renvoie juste un code d'erreur.
-            # 0 = Succès (Port Ouvert)
-            # Autre chose = Échec (Fermé/Filtré)
-            result = sock.connect_ex((ip, port))
-            
-            # On ferme tout de suite la connexion pour être poli et ne pas saturer le serveur
-            sock.close()
-            
-            if result == 0:
-                # 3. Le port est ouvert ! On essaie de deviner le service.
+            sock.settimeout(self.banner_timeout)
+            probe = PROBES.get(port, b"")
+
+            # Étape 1 : sonde par défaut ou écoute passive
+            if probe:
+                sock.sendall(probe)
+            data = b""
+            try:
+                data = sock.recv(2048)
+            except (socket.timeout, socket.error):
+                data = b""
+
+            # Étape 2 : fallback HTTP si rien reçu (ports non référencés)
+            if not data and not probe:
                 try:
-                    # getservbyport(80) renvoie "http", getservbyport(22) renvoie "ssh", etc.
-                    service_name = socket.getservbyport(port)
-                except:
-                    # Si le port n'est pas standard (ex: port 12345), on ne connaît pas le nom.
-                    service_name = "Inconnu"
-                
-                # On renvoie les infos positives
-                return {"port": port, "service": service_name}
-            else:
-                # Port fermé, on ne renvoie rien d'intéressant
+                    sock.sendall(b"HEAD / HTTP/1.0\r\n\r\n")
+                    data = sock.recv(2048)
+                except (socket.timeout, socket.error):
+                    return ""
+
+            return data.decode("utf-8", errors="ignore").strip()
+        except OSError:
+            return ""
+
+    @staticmethod
+    def _extract_version(service: str, banner: str) -> str:
+        """
+        Parse la bannière pour en extraire 'Produit Version'.
+        Retourne au minimum le nom du service si rien n'est reconnu.
+        """
+        if not banner:
+            return service
+
+        for pattern, _label in VERSION_PATTERNS:
+            match = re.search(pattern, banner, re.IGNORECASE)
+            if match:
+                # Certains patterns n'ont qu'un groupe (ex: Postfix)
+                if len(match.groups()) >= 2:
+                    return f"{match.group(1)} {match.group(2)}"
+                return match.group(1)
+
+        # Fallback : première ligne de la bannière, tronquée
+        first_line = banner.split("\n")[0].strip()
+        return first_line[:80] if first_line else service
+
+    # ─────────────────────────────────────────────
+    # SCAN UNITAIRE
+    # ─────────────────────────────────────────────
+
+    def scan_port(self, ip: str, port: int) -> Optional[Dict]:
+        """Teste un port et récupère sa bannière s'il est ouvert."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            if sock.connect_ex((ip, port)) != 0:
                 return None
-                
+
+            # Résolution du nom de service via /etc/services
+            try:
+                service = socket.getservbyport(port)
+            except OSError:
+                service = "unknown"
+
+            banner = self._grab_banner(sock, port)
+            version = self._extract_version(service, banner)
+
+            return {
+                "port":    port,
+                "service": service,
+                "banner":  banner[:120],     # Tronqué pour l'affichage
+                "version": version,
+            }
         except socket.error:
-            # En cas de gros problème réseau (câble débranché, etc.)
+            return None
+        finally:
+            sock.close()
+
+    # ─────────────────────────────────────────────
+    # SCAN PARALLÈLE
+    # ─────────────────────────────────────────────
+
+    def _resolve(self, target: str) -> Optional[str]:
+        """Résout le nom de domaine une seule fois avant le scan."""
+        try:
+            return socket.gethostbyname(target)
+        except socket.gaierror:
+            self.style.notify_error(f"Résolution DNS impossible pour : {target}")
             return None
 
-    def scan(self, target_ip, ports_list):
+    def scan(self, target: str, ports_list: Iterable[int]) -> List[Dict]:
         """
-        [Chef d'orchestre]
-        Distribue le travail de scan à plusieurs threads pour aller vite.
-        """
-        self.style.notify_info(f"Démarrage du scan de ports sur {target_ip}...")
-        self.style.notify_info(f"Ports à scanner : {len(ports_list)} (Mode Multi-thread)")
-        
-        open_ports = []
-        start_time = datetime.now() # Top départ du chrono
+        Scanne une liste de ports en parallèle.
 
-        # --- MAGIE DU MULTI-THREADING ---
-        # ThreadPoolExecutor crée un "pool" (une équipe) de 100 threads.
-        # Cela signifie qu'on scanne 100 ports SIMULTANÉMENT.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=100) as executor:
-            
-            # 1. On soumet toutes les tâches (futures) à l'executor.
-            # C'est comme donner 1000 lettres à poster à 100 facteurs.
-            futures = {executor.submit(self.scan_port, target_ip, port): port for port in ports_list}
-            
-            # 2. On attend les résultats au fur et à mesure qu'ils arrivent (as_completed)
+        Args:
+            target     : IP ou nom de domaine
+            ports_list : Itérable de ports à tester (ex: range(1, 1025))
+        """
+        ip = self._resolve(target)
+        if not ip:
+            return []
+
+        ports = list(ports_list)
+        self.style.notify_info(f"Cible : {target} ({ip}) | Ports : {len(ports)} | Threads : {self.threads}")
+
+        open_ports: List[Dict] = []
+        start = datetime.now()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.threads) as executor:
+            futures = {executor.submit(self.scan_port, ip, p): p for p in ports}
+
             for future in concurrent.futures.as_completed(futures):
-                result = future.result()
+                try:
+                    result = future.result()
+                except Exception as e:
+                    self.style.notify_debug(f"Erreur worker : {e}")
+                    continue
                 if result:
-                    # Si un port est ouvert, on l'ajoute à la liste
                     open_ports.append(result)
-                    # Feedback immédiat pour l'utilisateur (c'est satisfaisant de voir les ports apparaître)
-                    print(f"   -> Port {result['port']} ouvert ({result['service']})")
+                    self.style.notify_found(
+                        f"Port {result['port']:>5} ouvert — {result['version']}"
+                    )
 
-        end_time = datetime.now() # Fin du chrono
-        duration = end_time - start_time
-        print(f"\nScan terminé en {duration}.")
-        
-        # 3. Tri final : On remet les ports dans l'ordre (ex: 21, 22, 80...)
-        # Car avec le multi-threading, le port 80 peut répondre avant le port 21 !
-        open_ports.sort(key=lambda x: x['port'])
+        duration = (datetime.now() - start).total_seconds()
+        self.style.notify_info(f"Scan terminé en {duration:.2f}s — {len(open_ports)} port(s) ouvert(s).")
+
+        open_ports.sort(key=lambda x: x["port"])
         return open_ports
 
-    def display_results(self, open_ports):
+    # ─────────────────────────────────────────────
+    # AFFICHAGE
+    # ─────────────────────────────────────────────
+
+    def display_results(self, open_ports: List[Dict], target: Optional[str] = None) -> None:
         """
-        Affiche le tableau final propre.
+        Affiche le tableau des ports découverts.
+
+        FIX v2 : accepte un 'target' optionnel pour compatibilité avec main.py.
         """
+        title = f"PORTS OUVERTS{' — ' + target if target else ''}"
+        self.style.print_section(title)
+
         if not open_ports:
             self.style.notify_warning("Aucun port ouvert trouvé.")
             return
 
-        print("\n")
-        print("PORT\t\tSERVICE\t\tSTATUS")
-        print("-----------------------------------------")
-        
-        for p in open_ports:
-            # f-string pour un formatage propre avec tabulations (\t)
-            msg = f"{p['port']}\t\t{p['service']}\t\tOUVERT"
-            self.style.notify_success(msg)
-        print("\n")
+        rows = [
+            (p["port"], p["service"], p["version"], "OUVERT")
+            for p in open_ports
+        ]
+        self.style.print_table(
+            headers=["Port", "Service", "Version détectée", "Statut"],
+            rows=rows,
+            title=f"{len(open_ports)} service(s) exposé(s)"
+        )
 
-# --- Zone de Test (Exécuté si lancé directement) ---
+
+# ─────────────────────────────────────────────────────────────
+# TESTS AUTONOMES
+# ─────────────────────────────────────────────────────────────
+
 if __name__ == "__main__":
     try:
         scanner = PortScanner()
-        print("\n--- TEST : Port Scanner (Penops) ---")
-        
-        # Demande de l'IP
-        target_ip = input("Entrez une IP cible (ex: 127.0.0.1 ou scanme.nmap.org) > ")
-        
-        if target_ip:
-            # On définit la plage de ports à scanner
-            # range(1, 1025) génère les nombres de 1 à 1024
-            common_ports = range(1, 1025)
-            
-            # Lancement du scan
-            found_ports = scanner.scan(target_ip, common_ports)
-            scanner.display_results(found_ports)
-        else:
-            scanner.style.notify_error("Aucune IP fournie.")
-            
+        print("\n--- TEST : Port Scanner v2 (avec banner grabbing) ---")
+        target = input("IP/Domaine cible (ex: scanme.nmap.org) > ").strip()
+        if target:
+            results = scanner.scan(target, range(1, 1025))
+            scanner.display_results(results, target)
     except KeyboardInterrupt:
-
-        print("\n[!] Scan interrompu par l'utilisateur.")
+        print("\n[!] Scan interrompu.")

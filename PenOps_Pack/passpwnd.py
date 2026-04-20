@@ -1,130 +1,137 @@
 """
 Module: passpwnd.py
-Description: Vérifie si un mot de passe a été compromis dans une fuite de données (Data Breach).
-             
-             Sécurité (Concept de k-Anonymity) :
-             Ce script ne transmet JAMAIS votre mot de passe (ni même son hash complet) à l'API.
-             1. Il calcule le hash SHA-1 du mot de passe en local.
-             2. Il n'envoie que les 5 premiers caractères du hash au serveur.
-             3. Le serveur renvoie une liste de centaines de hashs qui commencent par ces 5 caractères.
-             4. Le script cherche le reste de votre hash dans cette liste, localement.
-             
-             C'est mathématiquement impossible pour le serveur de connaître votre mot de passe.
+Description: Audit de mots de passe via HaveIBeenPwned (k-anonymity).
+
+REFACTOR v2:
+  - Session HTTP persistante + retry exponentiel (429/5xx).
+  - Mode batch parallèle pour auditer des dumps de credentials.
+  - Mode interactif sécurisé (getpass — pas d'écho écran).
+  - API rétro-compatible : check_password(pwd) → int (inchangé).
 """
 
-import sys
-import os
-import hashlib  # Pour calculer l'empreinte numérique (hash) du mot de passe
-import requests # Pour interroger l'API HaveIBeenPwned
+import hashlib
+import getpass
+import requests
+from concurrent.futures import ThreadPoolExecutor
+from typing import List, Dict, Union, Tuple
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
 from tool_style import ToolStyle
 
+
 class BreachChecker:
-    """
-    Classe responsable de la vérification sécurisée des mots de passe.
-    """
+    """Audit de mots de passe via l'API pwnedpasswords (k-anonymity SHA-1)."""
 
-    def __init__(self):
+    BASE_URL = "https://api.pwnedpasswords.com/range/"
+
+    def __init__(self, max_workers: int = 10) -> None:
         self.style = ToolStyle()
+        self.max_workers = max_workers
 
-    def check_password(self, password):
+        # Session réutilisée entre requêtes (pool TCP + retries)
+        self.session = requests.Session()
+        retries = Retry(
+            total=5,
+            backoff_factor=1,
+            status_forcelist=[429, 500, 502, 503, 504],
+        )
+        self.session.mount("https://", HTTPAdapter(max_retries=retries))
+        self.session.headers.update({"User-Agent": "Penops-Toolkit/2.0"})
+
+    # ─────────────────────────────────────────────
+    # K-ANONYMITY
+    # ─────────────────────────────────────────────
+
+    @staticmethod
+    def _split_hash(password: str) -> Tuple[str, str]:
+        """Calcule SHA-1 et découpe en (prefix 5 chars, suffix reste)."""
+        sha1 = hashlib.sha1(password.encode("utf-8")).hexdigest().upper()
+        return sha1[:5], sha1[5:]
+
+    # ─────────────────────────────────────────────
+    # API PUBLIQUE — rétro-compatible avec main.py
+    # ─────────────────────────────────────────────
+
+    def check_password(self, password: str) -> int:
         """
-        Vérifie si le mot de passe est dans la base de données PwnedPasswords.
-        
-        Args:
-            password (str): Le mot de passe en clair à tester.
-            
+        Vérifie un mot de passe — API historique (conservée pour main.py).
+
         Returns:
-            int: Le nombre de fois que ce mot de passe a été vu dans des fuites (0 = Sûr).
+            -1 en cas d'erreur réseau, sinon le nombre d'apparitions dans les fuites.
         """
-        # --- ÉTAPE 1 : HACHAGE SHA-1 ---
-        # L'API HaveIBeenPwned utilise exclusivement l'algorithme SHA-1.
-        # .encode('utf-8') : Transforme le texte en octets (byte string).
-        # .hexdigest() : Récupère le hash sous forme de chaîne hexadécimale.
-        # .upper() : L'API demande des majuscules.
-        sha1password = hashlib.sha1(password.encode('utf-8')).hexdigest().upper()
-        
-        # --- ÉTAPE 2 : DÉCOUPAGE (k-Anonymity) ---
-        # On coupe le hash en deux parties :
-        # - prefix : Les 5 premiers caractères (ce qu'on envoie).
-        # - suffix : Tout le reste (ce qu'on garde secret).
-        prefix, suffix = sha1password[:5], sha1password[5:]
-        
+        prefix, suffix = self._split_hash(password)
         try:
-            # --- ÉTAPE 3 : REQUÊTE API ---
-            # On demande au serveur : "Donne-moi tous les hashs compromis qui commencent par ce préfixe".
-            url = f"https://api.pwnedpasswords.com/range/{prefix}"
-            response = requests.get(url, timeout=5)
-            
+            response = self.session.get(f"{self.BASE_URL}{prefix}", timeout=5)
             if response.status_code != 200:
-                self.style.notify_error(f"Erreur API : Code {response.status_code}")
-                return 0
-                
-            # --- ÉTAPE 4 : ANALYSE LOCALE ---
-            # La réponse du serveur est une liste de lignes texte au format : SUFFIXE:COMPTE
-            # Exemple de réponse :
-            # 0018A45C4D9:1
-            # 00D4F6612FA:584
-            # ...
-            
-            # On découpe chaque ligne reçue pour séparer le suffixe du compteur
-            hashes = (line.split(':') for line in response.text.splitlines())
-            
-            # On parcourt cette liste pour voir si NOTRE suffixe (la partie secrète) s'y trouve.
-            for h, count in hashes:
+                self.style.notify_error(f"Erreur API : HTTP {response.status_code}")
+                return -1
+
+            # Parsing paresseux (générateur) : ~800 lignes par prefix
+            for line in response.text.splitlines():
+                h, count = line.split(":", 1)
                 if h == suffix:
-                    # BINGO (ou plutôt DOMMAGE) : Notre hash complet existe dans la base.
                     return int(count)
-            
-            # Si on a fini la boucle sans trouver le suffixe, le mot de passe est sûr.
             return 0
-            
-        except requests.exceptions.RequestException as e:
-            # Gestion des erreurs de connexion (pas d'internet, DNS down...)
-            self.style.notify_error(f"Erreur de connexion internet : {e}")
-            return -1 # Code d'erreur spécial
 
-    def display_results(self, password, count):
-        """
-        Affiche le résultat avec un code couleur clair pour l'utilisateur.
-        """
-        print("\n" + "-"*50)
-        
+        except requests.RequestException as e:
+            self.style.notify_error(f"Erreur de connexion : {e}")
+            return -1
+
+    # ─────────────────────────────────────────────
+    # API ÉTENDUE — audit single / batch
+    # ─────────────────────────────────────────────
+
+    def audit_single(self, password: str) -> Dict[str, Union[str, int]]:
+        """Version enrichie : retourne un dictionnaire complet."""
+        count = self.check_password(password)
+        status = "ERROR" if count < 0 else "SUCCESS"
+        return {"password": password, "count": count, "status": status}
+
+    def audit_batch(self, passwords: List[str]) -> List[Dict]:
+        """Audit parallèle d'une liste de mots de passe."""
+        self.style.notify_info(f"Audit parallèle de {len(passwords)} mot(s) de passe...")
+        with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+            return list(pool.map(self.audit_single, passwords))
+
+    # ─────────────────────────────────────────────
+    # AFFICHAGE — rétro-compatible
+    # ─────────────────────────────────────────────
+
+    def display_results(self, password: str, count: int) -> None:
+        """Signature historique conservée : (password, count)."""
+        print("-" * 60)
         if count > 0:
-            # ALERTE ROUGE : Le mot de passe est connu des pirates.
-            self.style.notify_error("DANGER : MOT DE PASSE COMPROMIS !")
-            print(f"\nCe mot de passe apparait {count} fois dans des fuites de données publiques.")
-            print("Conseil de sécurité : Changez ce mot de passe immédiatement.")
-            
+            self.style.notify_error(f"COMPROMIS : '{password}' vu {count:,} fois dans des fuites publiques.")
+            print("   → Recommandation : rotation immédiate.")
         elif count == 0:
-            # SUCCÈS VERT : Le mot de passe est inconnu.
-            self.style.notify_success("BONNE NOUVELLE : Mot de passe non trouvé.")
-            print("\nCe mot de passe n'apparait dans aucune base de données de piratage connue.")
-            print("Il semble sûr (mais n'oubliez pas d'utiliser des caractères spéciaux).")
-            
+            self.style.notify_success(f"CLEAN : '{password}' absent des bases de fuites connues.")
         else:
-            # Cas d'erreur réseau (-1)
-            self.style.notify_warning("Impossible de vérifier le mot de passe (Problème de connexion).")
-            
-        print("-"*50 + "\n")
+            self.style.notify_warning(f"Erreur réseau lors de la vérification de '{password}'.")
 
-# --- Zone de Test (Exécuté si lancé directement) ---
+        if len(password) < 12:
+            self.style.notify_warning("Longueur < 12 caractères (en dessous du seuil recommandé).")
+        print("-" * 60)
+
+    # ─────────────────────────────────────────────
+    # MODE INTERACTIF SÉCURISÉ
+    # ─────────────────────────────────────────────
+
+    def interactive_secure_mode(self) -> None:
+        """Saisie masquée (getpass) pour éviter le shoulder-surfing."""
+        self.style.notify_info("Mode sécurisé : les entrées ne s'affichent pas.")
+        while True:
+            try:
+                pwd = getpass.getpass("\n[?] Mot de passe (Ctrl+C pour quitter) : ")
+                if pwd:
+                    count = self.check_password(pwd)
+                    self.display_results(pwd, count)
+            except KeyboardInterrupt:
+                print()
+                break
+
+
 if __name__ == "__main__":
-    try:
-        checker = BreachChecker()
-        checker.style.print_banner()
-        print("--- TEST : Password Breach Checker (Penops) ---\n")
-        print("Note de sécurité : Votre mot de passe est haché localement.")
-        print("Seuls les 5 premiers caractères du hash sont envoyés à l'API (k-Anonymity).\n")
-        
-        user_pass = input("Entrez un mot de passe à tester : ")
-        
-        if user_pass:
-            checker.style.notify_info("Hachage et vérification en cours...")
-            count = checker.check_password(user_pass)
-            checker.display_results(user_pass, count)
-        else:
-            checker.style.notify_error("Mot de passe vide.")
-            
-    except KeyboardInterrupt:
-
-        print("\n[!] Arrêt par l'utilisateur.")
+    checker = BreachChecker()
+    checker.style.print_banner()
+    checker.interactive_secure_mode()
