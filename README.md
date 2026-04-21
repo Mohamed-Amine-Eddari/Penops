@@ -4,19 +4,26 @@ Framework CLI modulaire regroupant des outils de reconnaissance, d'audit web et 
 
 ## Installation
 
-Clone the repository
+1. Clone the repository
 
 ```bash
 git clone https://github.com/HAITAMELKAZBARI/PENTEST_TOOLKIT/
 cd PENTEST_TOOLKIT/
-chmod +x setup.sh
-chmod +x setup.sh
 ```
 
-Pour les scans ARP (`[1]`), lancer en root/admin :
+2. Install dependencies
 ```bash
-sudo python main.py
+chmod +x setup.sh
+sudo ./setup.sh
 ```
+⚠️ Some modules (e.g., port scanning, CVE scanning) require root privileges.
+
+3. Pour lancer l'outil 
+
+```bash
+sudo Penops
+```
+
 
 ## Variables d'environnement optionnelles
 
