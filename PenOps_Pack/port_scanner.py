@@ -201,10 +201,22 @@ class PortScanner:
             sock.close()
 
     def _resolve(self, target: str) -> Optional[str]:
+        """Extrait l'hôte d'une URL et résout l'IP."""
+        from urllib.parse import urlparse
+        
+        # 1. Nettoyage de la cible (URL -> host)
+        clean_target = target.strip()
+        if "://" in clean_target:
+            clean_target = urlparse(clean_target).netloc
+        
+        # 2. Suppression du port si présent (ex: host:50234)
+        if ":" in clean_target:
+            clean_target = clean_target.split(":")[0]
+            
         try:
-            return socket.gethostbyname(target)
+            return socket.gethostbyname(clean_target)
         except socket.gaierror:
-            self.style.notify_error(f"DNS échoué : {target}")
+            self.style.notify_error(f"DNS échoué : {clean_target}")
             return None
 
     def scan(self, target: str, ports_list: Iterable[int]) -> List[Dict]:

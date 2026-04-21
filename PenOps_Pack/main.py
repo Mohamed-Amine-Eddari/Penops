@@ -41,33 +41,37 @@ class PenopsShell:
 
     def __init__(self):
         self.style = ToolStyle()
-        # État global de la session pour la génération de rapport
+        # État global de la session : stocke les résultats de chaque module
+        # pour permettre la génération d'un rapport PDF consolidé en fin de session.
         self.history = {
-            "target": None,
-            "network_scan": None,
-            "port_scan": None,
-            "shodan": None,
-            "pass_check": None,
-            "url_enum": None,
-            "vuln_scan": None,
-            "crack_scan": None,
-            "web_scan": None
+            "target": None,       # Cible principale de l'audit
+            "network_scan": None, # Résultats ARP
+            "port_scan": None,    # Liste des ports et bannières
+            "shodan": None,       # Données OSINT Shodan
+            "pass_check": None,   # Résultat HIBP
+            "url_enum": None,     # Chemins web trouvés
+            "vuln_scan": None,    # Rapport CVE détaillé
+            "crack_scan": None,   # Résultat du cassage de hash
+            "web_scan": None      # Failles XSS/SQLi/SSTI
         }
 
     @staticmethod
     def clear_screen():
+        """Nettoie le terminal de façon multi-système."""
         os.system("cls" if os.name == "nt" else "clear")
 
     @staticmethod
     def pause():
+        """Marque une pause pour laisser l'utilisateur lire les résultats."""
         print()
         input("Appuyez sur ENTRÉE pour revenir au menu...")
 
     # ─────────────────────────────────────────────
-    # ACTIONS
+    # ACTIONS (Gestionnaires de menus)
     # ─────────────────────────────────────────────
 
     def menu_network_scan(self):
+        """Lance la découverte d'hôtes sur un réseau local via ARP."""
         print("\n--- [1] SCAN RÉSEAU (ARP Discovery) ---")
         target = input("Plage IP (ex: 192.168.1.0/24) > ").strip()
         if target:
@@ -75,7 +79,7 @@ class PenopsShell:
                 scanner = NetworkScanner()
                 results = scanner.scan(target)
                 scanner.display_results(results)
-                # Sauvegarde pour le rapport
+                # Sauvegarde pour le rapport final
                 self.history["network_scan"] = results
                 if not self.history["target"]:
                     self.history["target"] = target
@@ -228,7 +232,9 @@ class PenopsShell:
 
         target = self.history["target"] or "PenOps_Target"
         timestamp = time.strftime("%Y%m%d_%H%M%S")
-        output_path = f"reports/report_{target.replace('://', '_').replace('/', '_')}_{timestamp}.pdf"
+        # Nettoyage sécurisé pour Windows (suppression de : / \ etc)
+        safe_target = target.replace("://", "_").replace("/", "_").replace(":", "_").replace("\\", "_")
+        output_path = f"reports/report_{safe_target}_{timestamp}.pdf"
 
         self.style.notify_info(f"Préparation du rapport pour {target}...")
         
@@ -243,6 +249,7 @@ class PenopsShell:
             if self.history["url_enum"]:     builder.add_url_enum(self.history["url_enum"])
             if self.history["web_scan"]:     builder.add_web_scan(self.history["web_scan"])
             if self.history["crack_scan"]:   builder.add_crack_res(self.history["crack_scan"])
+            if self.history["vuln_scan"]:    builder.add_vuln_scan(self.history["vuln_scan"])
             
             path = builder.build()
             self.style.notify_success(f"Rapport généré avec succès : {path}")
