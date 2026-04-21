@@ -43,6 +43,7 @@ from cve_search    import CVESearcher
 from cve_scan      import VulnScanner
 from hashcracker   import HashCracker
 from xss_scanner   import XSSScanner
+from pdf_report    import PenOpsReportBuilder
 
 # network_scanner nécessite scapy (root) → import conditionnel
 try:
@@ -855,6 +856,168 @@ async def penops_shodan_search(params: ShodanQueryInput) -> str:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# OUTIL 11 — GÉNÉRATION DE RAPPORT PDF
+# ═══════════════════════════════════════════════════════════════════════════
+
+class PdfReportInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    target: str = Field(
+        ...,
+        description="IP ou domaine audité (ex: '10.0.2.4')",
+        min_length=1,
+        max_length=255,
+    )
+    output_path: str = Field(
+        default="",
+        description=(
+            "Chemin absolu du fichier PDF de sortie. "
+            "Si vide, le rapport est créé dans /tmp/penops_<target>_<timestamp>.pdf"
+        ),
+        max_length=500,
+    )
+    operator: str = Field(
+        default="PenOps Operator",
+        description="Nom de l'opérateur affiché sur la page de couverture",
+        max_length=100,
+    )
+    classification: str = Field(
+        default="CONFIDENTIEL",
+        description="Niveau de classification (ex: 'CONFIDENTIEL', 'TLP:RED', 'USAGE INTERNE')",
+        max_length=50,
+    )
+    # Données des scans — chacune est optionnelle
+    port_scan_json: Optional[str] = Field(
+        default=None,
+        description=(
+            "JSON brut retourné par penops_port_scan "
+            "(champ 'open_ports' de la réponse)"
+        ),
+    )
+    vuln_scan_json: Optional[str] = Field(
+        default=None,
+        description=(
+            "JSON brut retourné par penops_vuln_scan "
+            "(champ 'details' de la réponse)"
+        ),
+    )
+    url_enum_json: Optional[str] = Field(
+        default=None,
+        description="JSON brut complet retourné par penops_url_enum",
+    )
+    xss_scan_json: Optional[str] = Field(
+        default=None,
+        description="JSON brut complet retourné par penops_xss_scan",
+    )
+
+
+@mcp.tool(
+    name="penops_generate_report",
+    annotations={
+        "title": "Génération de rapport PDF professionnel",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def penops_generate_report(params: PdfReportInput) -> str:
+    """
+    Compile les résultats de un ou plusieurs scans PenOps en un rapport PDF
+    professionnel (page de couverture, résumé exécutif, tableaux de ports,
+    analyse CVE colorée par sévérité, énumération web, scanner XSS).
+
+    Workflow recommandé :
+        1. penops_vuln_scan  → copier le JSON complet dans vuln_scan_json
+        2. penops_url_enum   → copier le JSON complet dans url_enum_json  (optionnel)
+        3. penops_xss_scan   → copier le JSON complet dans xss_scan_json  (optionnel)
+        4. penops_generate_report → retourne le chemin du PDF généré
+
+    Chaque champ *_json accepte le JSON complet tel que retourné par l'outil
+    correspondant (pas besoin d'extraire un sous-champ manuellement).
+
+    Args:
+        params.target          (str): Cible auditée
+        params.output_path     (str): Chemin du PDF (auto si vide)
+        params.operator        (str): Nom de l'opérateur
+        params.classification  (str): Niveau de classification
+        params.port_scan_json  (str): JSON de penops_port_scan  (optionnel)
+        params.vuln_scan_json  (str): JSON de penops_vuln_scan  (optionnel)
+        params.url_enum_json   (str): JSON de penops_url_enum   (optionnel)
+        params.xss_scan_json   (str): JSON de penops_xss_scan   (optionnel)
+
+    Returns:
+        JSON: {success, output_path, pages_hint, sections_included}
+    """
+    import datetime as _dt
+
+    def _run():
+        # ── Résolution du chemin de sortie ──
+        if params.output_path:
+            out = params.output_path
+        else:
+            ts  = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+            safe_target = params.target.replace("/", "_").replace(":", "_")
+            out = f"/tmp/penops_{safe_target}_{ts}.pdf"
+
+        builder = PenOpsReportBuilder(
+            target         = params.target,
+            output_path    = out,
+            operator       = params.operator,
+            classification = params.classification,
+        )
+
+        sections = []
+
+        # ── vuln_scan (prioritaire — contient aussi les infos de ports) ──
+        if params.vuln_scan_json:
+            raw = json.loads(params.vuln_scan_json)
+            # Accepte soit le JSON complet {target, summary, details}
+            # soit directement la liste de ports
+            details = raw.get("details", raw) if isinstance(raw, dict) else raw
+            builder.add_vuln_scan(details)
+            sections.append("vuln_scan")
+        # ── port_scan seul (si pas de vuln_scan) ──
+        elif params.port_scan_json:
+            raw = json.loads(params.port_scan_json)
+            ports = raw.get("open_ports", raw) if isinstance(raw, dict) else raw
+            builder.add_port_scan(ports)
+            sections.append("port_scan")
+
+        if params.url_enum_json:
+            builder.add_url_enum(json.loads(params.url_enum_json))
+            sections.append("url_enum")
+
+        if params.xss_scan_json:
+            builder.add_xss_scan(json.loads(params.xss_scan_json))
+            sections.append("xss_scan")
+
+        if not sections:
+            raise ValueError(
+                "Aucune donnée fournie. Passez au moins un des champs "
+                "*_json (vuln_scan_json, port_scan_json, url_enum_json, xss_scan_json)."
+            )
+
+        path = builder.build()
+        size = os.path.getsize(path)
+        return path, sections, size
+
+    try:
+        pdf_path, sections, size_bytes = await asyncio.to_thread(_run)
+        return _fmt({
+            "success":           True,
+            "output_path":       pdf_path,
+            "file_size_kb":      round(size_bytes / 1024, 1),
+            "sections_included": sections,
+            "message":           f"Rapport PDF généré avec succès → {pdf_path}",
+        })
+    except ValueError as e:
+        return _err(str(e))
+    except Exception as e:
+        return _err(f"Erreur génération PDF : {e}")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # RESOURCE — Statut du serveur
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -864,17 +1027,18 @@ async def server_status() -> str:
     return json.dumps({
         "server":  "PenOps MCP v2",
         "modules": {
-            "network_scan":   "available" if _NETWORK_AVAILABLE else "unavailable (scapy/root requis)",
-            "port_scan":      "available",
-            "cve_by_id":      "available (NVD v2)",
-            "cve_by_product": "available (NVD v2 — NVD_API_KEY recommandée)",
-            "vuln_scan":      "available",
-            "url_enum":       "available",
-            "xss_scan":       "available",
-            "breach_check":   "available",
-            "hash_crack":     "available",
-            "shodan_ip":      "available" if _SHODAN_AVAILABLE else "unavailable (pip install shodan)",
-            "shodan_search":  "available" if _SHODAN_AVAILABLE else "unavailable (pip install shodan)",
+            "network_scan":    "available" if _NETWORK_AVAILABLE else "unavailable (scapy/root requis)",
+            "port_scan":       "available",
+            "cve_by_id":       "available (NVD v2)",
+            "cve_by_product":  "available (NVD v2 — NVD_API_KEY recommandée)",
+            "vuln_scan":       "available",
+            "url_enum":        "available",
+            "xss_scan":        "available",
+            "breach_check":    "available",
+            "hash_crack":      "available",
+            "shodan_ip":       "available" if _SHODAN_AVAILABLE else "unavailable (pip install shodan)",
+            "shodan_search":   "available" if _SHODAN_AVAILABLE else "unavailable (pip install shodan)",
+            "generate_report": "available (reportlab)",
         },
         "env_vars": {
             "NVD_API_KEY":    "SET" if os.environ.get("NVD_API_KEY") else "NOT SET (mode lent : 1 req/6s)",
