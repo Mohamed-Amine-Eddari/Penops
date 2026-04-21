@@ -118,6 +118,13 @@ class CVESearcher:
                 params={"cveId": cve_id},
                 timeout=15
             )
+            if response.status_code == 403:
+                self.style.notify_warning(
+                    "NVD API : accès refusé (HTTP 403). "
+                    "Définissez NVD_API_KEY pour lever la restriction. "
+                    "Clé gratuite : https://nvd.nist.gov/developers/request-an-api-key"
+                )
+                return None
             if response.status_code != 200:
                 self.style.notify_error(f"NVD a répondu HTTP {response.status_code}")
                 return None
@@ -155,13 +162,25 @@ class CVESearcher:
                 },
                 timeout=20
             )
+            if response.status_code == 403:
+                self.style.notify_warning(
+                    "NVD API : accès refusé (HTTP 403). "
+                    "Définissez NVD_API_KEY pour lever la restriction."
+                )
+                return []
             if response.status_code != 200:
                 self.style.notify_error(f"NVD a répondu HTTP {response.status_code}")
                 return []
 
             data = response.json()
             vulns = data.get("vulnerabilities", [])
-            return [self._parse_vulnerability(v) for v in vulns[:limit]]
+            parsed = [self._parse_vulnerability(v) for v in vulns]
+            # Tri par CVSS décroissant avant de tronquer
+            def _score(c):
+                try: return float(c.get("cvss") or 0)
+                except (TypeError, ValueError): return 0.0
+            parsed.sort(key=_score, reverse=True)
+            return parsed[:limit]
 
         except requests.RequestException as e:
             self.style.notify_error(f"Erreur réseau : {e}")
