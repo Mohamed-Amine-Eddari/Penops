@@ -202,7 +202,7 @@ class PenOpsReportBuilder:
 
     def _section_title(self, text):
         t = Table([[Paragraph(text, self._styles["section"])]], colWidths=[18.6*cm])
-        t.setStyle(TableStyle([("BACKGROUND", C_HEADER_BG), ("LINEBELOW", (0,0), (-1,-1), 2, C_ACCENT)]))
+        t.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,-1), C_HEADER_BG), ("LINEBELOW", (0,0), (-1,-1), 2, C_ACCENT)]))
         return KeepTogether([Spacer(1, 0.5*cm), t, Spacer(1, 0.2*cm)])
 
     def _table_style(self):
