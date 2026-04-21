@@ -1,179 +1,457 @@
 """
 Module: url_enum.py
-Description: Scanner de répertoires web (Directory Buster).
-             Cherche des fichiers et dossiers cachés sur un site web en testant une liste de noms communs.
-             C'est une attaque par force brute (Brute-force) sur les URLs.
-             
-             Principe :
-             1. On prend une URL de base (ex: http://site.com)
-             2. On ajoute des noms de dossiers (ex: /admin, /login, /backup)
-             3. On regarde le code de réponse HTTP (200 = Trouvé, 403 = Interdit, 404 = Inconnu)
-             
+Description: Scanner de répertoires web haute performance.
+             Utilise requests.Session() avec pooling TCP, multi-threading,
+             et gère les certificats SSL auto-signés (fréquents en pentest interne).
+
+AMÉLIORATIONS v2.1:
+  - FIX: Distinction correcte des codes 401 et 403 (étaient fusionnés)
+  - FIX: Validation de l'URL cible avant le scan
+  - Ajout de la méthode HEAD (plus rapide, moins de bande passante) avec fallback GET
+  - User-Agent aléatoire pour éviter les filtres WAF basiques
+  - Barre de progression temps réel via ToolStyle
+  - Export des résultats en JSON/CSV
+  - Nombre de threads configurable (défaut sécurisé : 20)
+  - Timeout configurable par l'utilisateur
+  - Filtrage par code de statut personnalisable
+  - Affichage des résultats en tableau trié par code de statut
+  - Gestion du Ctrl+C propre (pas de stack trace)
 """
 
-import sys
 import os
-import concurrent.futures # Pour le Multi-threading (scanner plusieurs dossiers en même temps)
-import requests # La librairie standard pour faire des requêtes HTTP en Python
+import csv
+import json
+import random
+import concurrent.futures
+from typing import List, Tuple, Optional, Set
+from datetime import datetime
+from urllib.parse import urlparse
+
+import requests
+import urllib3
+
 from tool_style import ToolStyle
 
+# Désactivation des alertes SSL (standard en pentest — cibles avec certs auto-signés)
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+
+# ─────────────────────────────────────────────
+# CONSTANTES
+# ─────────────────────────────────────────────
+
+import os as _os
+DEFAULT_EXPORT_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "reports")
+
+# Wordlist intégrée (fallback si aucun dictionnaire fourni)
+BUILTIN_WORDLIST = [
+    "admin", "administrator", "login", "signin", "dashboard", "panel",
+    "config", "configuration", "backup", "backups", "db", "database",
+    "uploads", "upload", "files", "file", "assets", "static",
+    "api", "api/v1", "api/v2", "api/v3", "graphql", "rest",
+    ".git", ".git/config", ".env", ".env.local", ".env.production",
+    "server-status", "server-info", "status", "health", "healthz",
+    "robots.txt", "sitemap.xml", "sitemap.json", "crossdomain.xml",
+    "phpinfo.php", "info.php", "test.php", "debug.php",
+    "wp-admin", "wp-login.php", "wp-config.php",  # WordPress
+    "joomla", "administrator/index.php",            # Joomla
+    "phpmyadmin", "pma", "mysql",                  # DBs
+    "jenkins", "jenkins/login", "sonar",            # DevOps
+    "actuator", "actuator/health", "actuator/env",  # Spring Boot
+    ".DS_Store", "Thumbs.db",                       # Fuite de métadonnées
+    "CHANGELOG", "README", "README.md",
+]
+
+# Pool de User-Agents pour la rotation (évite les filtres WAF basiques)
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Edge/124.0.0.0",
+    "curl/8.7.1",  # Certains endpoints API n'acceptent que curl
+]
+
+# Codes HTTP considérés comme "intéressants" par défaut
+INTERESTING_STATUS_CODES: Set[int] = {200, 201, 204, 301, 302, 307, 308, 401, 403, 405, 500}
+
+
 class UrlEnum:
-    """
-    Classe chargée de l'énumération Web.
-    Elle agit comme un mini "DirBuster" ou "Gobuster".
-    """
+    """Moteur de découverte de répertoires et fichiers HTTP/HTTPS par brute-force."""
 
-    def __init__(self):
-        self.style = ToolStyle()
-        # On définit un User-Agent personnalisé.
-        # Pourquoi ? Certains pare-feux (WAF) bloquent les scripts Python par défaut (User-Agent: python-requests/x.x).
-        # En mettant un nom "pro", on passe plus facilement inaperçu.
-        self.headers = {
-            "User-Agent": "Penops/1.0 (Educational Pentest Framework)"
-        }
-
-    def check_path(self, base_url, path):
+    def __init__(self, threads: int = 20, timeout: float = 5.0,
+                 rotate_ua: bool = True, debug: bool = False) -> None:
         """
-        [Unité de travail]
-        Teste UN seul dossier sur le site cible.
+        Args:
+            threads   : Nombre de threads parallèles (défaut: 20, max recommandé: 50)
+            timeout   : Timeout par requête en secondes (défaut: 5)
+            rotate_ua : Active la rotation du User-Agent (défaut: True)
+            debug     : Active les messages de debug
+        """
+        self.style = ToolStyle(debug=debug)
+        self.threads = min(threads, 100)  # Plafond de sécurité pour ne pas DoS la cible
+        self.timeout = timeout
+        self.rotate_ua = rotate_ua
+
+        # Session HTTP persistante — réutilise les connexions TCP (HTTP keep-alive)
+        self.session = requests.Session()
+        self._set_user_agent()
+
+        # Adaptateur avec pool de connexions dimensionné pour les threads
+        adapter = requests.adapters.HTTPAdapter(
+            pool_connections=self.threads,
+            pool_maxsize=self.threads,
+            max_retries=0  # Pas de retry auto — on gère manuellement
+        )
+        self.session.mount("http://", adapter)
+        self.session.mount("https://", adapter)
+
+    def _set_user_agent(self) -> None:
+        """Définit un User-Agent (aléatoire si rotate_ua=True)."""
+        ua = random.choice(USER_AGENTS) if self.rotate_ua else USER_AGENTS[0]
+        self.session.headers.update({"User-Agent": ua})
+
+    # ─────────────────────────────────────────────
+    # VALIDATION
+    # ─────────────────────────────────────────────
+
+    @staticmethod
+    def _validate_url(url: str) -> Optional[str]:
+        """
+        Valide et normalise l'URL cible.
+        Ajoute le schéma https:// si absent.
+
+        Returns:
+            URL normalisée, ou None si invalide.
+        """
+        if not url:
+            return None
+
+        # Ajout du schéma si manquant
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+
+        parsed = urlparse(url)
+        if not parsed.netloc:
+            return None  # Pas de domaine/IP reconnu
+
+        return url.rstrip("/")
+
+    # ─────────────────────────────────────────────
+    # REQUÊTE UNITAIRE
+    # ─────────────────────────────────────────────
+
+    def check_path(self, base_url: str, path: str) -> Optional[Tuple[str, int]]:
+        """
+        Sonde un chemin HTTP avec une requête HEAD (puis GET en fallback).
+        
+        Stratégie :
+          1. HEAD : léger, rapide, pas de corps de réponse transmis
+          2. Si HEAD retourne 405 (méthode non autorisée) → fallback GET
         
         Args:
-            base_url (str): Le site racine (ex: http://google.com)
-            path (str): Le mot à tester (ex: admin)
-            
+            base_url: URL de base (ex: https://target.com)
+            path    : Chemin à tester (ex: admin/login)
+
         Returns:
-            tuple: (url_complete, code_status) si le dossier existe, sinon None.
+            Tuple (url_complète, code_http) si intéressant, None sinon.
         """
-        # Construction propre de l'URL pour éviter les doubles slashs (http://site.com//admin)
-        # .rstrip('/') enlève le slash à la fin de l'URL de base
-        # .lstrip('/') enlève le slash au début du chemin
-        url = f"{base_url.rstrip('/')}/{path.lstrip('/')}"
-        
+        url = f"{base_url}/{path.lstrip('/')}"
+
+        # Rotation du User-Agent à chaque requête si activée
+        if self.rotate_ua:
+            self._set_user_agent()
+
         try:
-            # Envoi de la requête HTTP GET
-            # timeout=3 : On attend max 3 secondes. Si le serveur rame, on passe au suivant.
-            response = requests.get(url, headers=self.headers, timeout=3)
-            
-            # Analyse du Code HTTP (Status Code)
-            
-            # 200 OK : La page existe et on peut la voir. BINGO !
-            if response.status_code == 200:
-                return (url, 200)
-            
-            # 403 Forbidden : La page existe mais le serveur nous interdit l'entrée.
-            # C'est souvent très intéressant (zone admin, fichiers de config...).
-            elif response.status_code == 403:
-                return (url, 403)
-            
-            # 404 Not Found (et autres erreurs 500, etc.) : On ignore.
+            # Tentative HEAD d'abord (sans télécharger le corps)
+            response = self.session.head(
+                url,
+                timeout=self.timeout,
+                allow_redirects=False,
+                verify=False
+            )
+
+            # Fallback GET si HEAD refusé ou non implémenté par le serveur
+            if response.status_code == 405:
+                response = self.session.get(
+                    url,
+                    timeout=self.timeout,
+                    allow_redirects=False,
+                    verify=False
+                )
+
+            status = response.status_code
+
+            # FIX: Retourne le code réel (401 et 403 sont distincts)
+            if status in INTERESTING_STATUS_CODES:
+                return (url, status)
+
             return None
 
-        except requests.RequestException:
-            # Si le site est hors ligne ou coupe la connexion, on ignore silencieusement.
+        except requests.exceptions.Timeout:
+            # Timeout silencieux — normal en pentest sur réseaux lents
+            return None
+        except requests.exceptions.ConnectionError:
+            # Hôte injoignable sur ce chemin — normal
+            return None
+        except requests.exceptions.RequestException as e:
+            self.style.notify_debug(f"Erreur réseau sur {url}: {e}")
             return None
 
-    def scan(self, target_url, wordlist_path=None):
+    # ─────────────────────────────────────────────
+    # SCAN PRINCIPAL
+    # ─────────────────────────────────────────────
+
+    def scan(self, target_url: str, wordlist_path: Optional[str] = None,
+             status_filter: Optional[Set[int]] = None) -> List[Tuple[str, int]]:
         """
-        [Moteur de Scan]
-        Orchestre le scan en utilisant plusieurs threads pour aller vite.
+        Exécute l'énumération multi-threadée de répertoires HTTP.
+
+        Args:
+            target_url   : URL cible (ex: https://target.com)
+            wordlist_path: Chemin vers un dictionnaire (None = liste intégrée)
+            status_filter: Set de codes HTTP à inclure (None = tous les intéressants)
+
+        Returns:
+            Liste triée de tuples (url, code_http) — résultats détectés.
         """
-        # Liste de secours (Fallback) si l'utilisateur n'a pas de fichier dictionnaire.
-        # Ce sont les dossiers les plus critiques à vérifier absolument.
-        default_paths = [
-            "admin", "login", "dashboard", "config", "backup", "uploads", "images",
-            "assets", "includes", "api", "test", "administrator", "wp-admin",
-            "robots.txt", "sitemap.xml", ".env", ".git", "server-status", "phpmyadmin"
-        ]
-        
-        paths_to_test = []
+        # Validation et normalisation de l'URL
+        validated_url = self._validate_url(target_url)
+        if not validated_url:
+            self.style.notify_error(f"URL invalide : '{target_url}'. Exemple valide : https://target.com")
+            return []
 
-        # 1. Chargement de la Wordlist (Dictionnaire)
-        if wordlist_path and os.path.exists(wordlist_path):
-            self.style.notify_info(f"Chargement de la wordlist : {wordlist_path}")
-            try:
-                # encoding='utf-8' et errors='ignore' pour éviter de planter sur un caractère bizarre
-                with open(wordlist_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    # On lit tout le fichier et on nettoie les espaces
-                    paths_to_test = [line.strip() for line in f if line.strip()]
-            except Exception as e:
-                self.style.notify_error(f"Erreur de lecture du fichier : {e}")
-                return []
-        else:
-            self.style.notify_info("Aucune wordlist fournie. Utilisation de la liste par défaut (Top 20).")
-            paths_to_test = default_paths
+        target_url = validated_url
+        active_filter = status_filter or INTERESTING_STATUS_CODES
 
-        self.style.notify_info(f"Démarrage du scan Web sur {target_url}...")
-        self.style.notify_info(f"Chemins à tester : {len(paths_to_test)} (Mode Multi-thread)")
-        
-        found_urls = []
-        
-        # 2. Lancement du Multi-threading
-        # On lance 20 requêtes en parallèle.
-        # Attention : Ne pas mettre un chiffre trop haut (ex: 100) pour ne pas faire tomber le site (DDoS involontaire).
-        with concurrent.futures.ThreadPoolExecutor(max_workers=20) as executor:
-            
-            # On prépare toutes les requêtes
-            futures = {executor.submit(self.check_path, target_url, path): path for path in paths_to_test}
-            
-            # On traite les réponses dès qu'elles arrivent
-            for future in concurrent.futures.as_completed(futures):
-                result = future.result()
-                if result:
-                    url, status = result
-                    found_urls.append(result)
-                    
-                    # Feedback immédiat pour l'utilisateur
-                    if status == 200:
-                        print(f"   [+] Trouvé (200) : {url}")
-                    elif status == 403:
-                        print(f"   [!] Interdit (403): {url}")
+        # Chargement du dictionnaire
+        paths_to_test = self._load_wordlist(wordlist_path)
+        if not paths_to_test:
+            return []
 
+        self.style.notify_info(
+            f"Cible : {target_url} | Payloads : {len(paths_to_test)} | "
+            f"Threads : {self.threads} | Timeout : {self.timeout}s"
+        )
+
+        found_urls: List[Tuple[str, int]] = []
+        completed = 0
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.threads) as executor:
+                # Soumission de tous les futurs
+                futures = {
+                    executor.submit(self.check_path, target_url, path): path
+                    for path in paths_to_test
+                }
+
+                for future in concurrent.futures.as_completed(futures):
+                    completed += 1
+                    self.style.print_progress(completed, len(paths_to_test), "Énumération")
+
+                    result = future.result()
+                    if result:
+                        url, status = result
+                        # Application du filtre de statuts
+                        if status in active_filter:
+                            found_urls.append(result)
+                            self._print_finding(url, status)
+
+        except KeyboardInterrupt:
+            # FIX: Arrêt propre sur Ctrl+C — pas de stack trace
+            print()  # Saut de ligne après la barre de progression
+            self.style.notify_warning("Scan interrompu par l'utilisateur (Ctrl+C).")
+            self.style.notify_info(f"Résultats partiels : {len(found_urls)} trouvés avant interruption.")
+
+        # Tri des résultats par code HTTP pour faciliter la lecture
+        found_urls.sort(key=lambda x: x[1])
         return found_urls
 
-    def display_results(self, results):
+    def _load_wordlist(self, wordlist_path: Optional[str]) -> List[str]:
         """
-        Affiche le bilan final propre.
-        """
-        print("\n" + "="*50)
-        print(" RÉSULTATS DU SCAN WEB")
-        print("="*50)
+        Charge le dictionnaire depuis un fichier ou utilise la liste intégrée.
         
+        Returns:
+            Liste de chemins à tester (vide si erreur critique).
+        """
+        if not wordlist_path:
+            self.style.notify_info(
+                f"Aucun dictionnaire fourni. Utilisation de la liste intégrée "
+                f"({len(BUILTIN_WORDLIST)} entrées)."
+            )
+            return BUILTIN_WORDLIST
+
+        if not os.path.isfile(wordlist_path):
+            self.style.notify_warning(
+                f"Dictionnaire introuvable : {wordlist_path}. "
+                f"Fallback sur la liste intégrée."
+            )
+            return BUILTIN_WORDLIST
+
+        try:
+            with open(wordlist_path, "r", encoding="utf-8", errors="ignore") as f:
+                paths = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+
+            if not paths:
+                self.style.notify_error("Le dictionnaire est vide.")
+                return []
+
+            self.style.notify_success(f"Dictionnaire chargé : {len(paths)} entrées ({wordlist_path})")
+            return paths
+
+        except OSError as e:
+            self.style.notify_error(f"Erreur de lecture du dictionnaire : {e}")
+            return []
+
+    def _print_finding(self, url: str, status: int) -> None:
+        """Affiche une découverte avec le bon niveau de criticité visuelle."""
+        print()  # Saut de ligne pour ne pas écraser la barre de progression
+        if status == 200:
+            self.style.notify_found(f"[200 OK]       {url}")
+        elif status in (201, 204):
+            self.style.notify_success(f"[{status}]         {url}")
+        elif status in (301, 302, 307, 308):
+            self.style.notify_info(f"[{status} Redirect] {url}")
+        elif status == 401:
+            self.style.notify_warning(f"[401 Auth Req] {url}")  # FIX: 401 distinct de 403
+        elif status == 403:
+            self.style.notify_warning(f"[403 Forbidden]{url}")
+        elif status == 405:
+            self.style.notify_info(f"[405 Method]   {url}")
+        elif status == 500:
+            self.style.notify_error(f"[500 Error]    {url}")
+        else:
+            self.style.notify_info(f"[{status}]          {url}")
+
+    # ─────────────────────────────────────────────
+    # AFFICHAGE RÉSULTATS
+    # ─────────────────────────────────────────────
+
+    def display_results(self, results: List[Tuple[str, int]]) -> None:
+        """Affiche le rapport final structuré en tableau."""
+        self.style.print_section("RAPPORT D'ÉNUMÉRATION HTTP")
+
         if not results:
-            self.style.notify_warning("Aucun répertoire intéressant trouvé.")
-        else:
-            for url, status in results:
-                if status == 200:
-                    self.style.notify_success(f"(200 OK) {url}")
-                elif status == 403:
-                    self.style.notify_warning(f"(403 Forbidden) {url}")
-        
-        print("="*50 + "\n")
+            self.style.notify_warning("Aucune ressource sensible détectée.")
+            return
 
-# --- Zone de Test ---
+        # Tri par code HTTP puis par URL
+        sorted_results = sorted(results, key=lambda x: (x[1], x[0]))
+
+        rows = [(url, str(status), self._status_label(status)) for url, status in sorted_results]
+        self.style.print_table(
+            ["URL", "Code", "Signification"],
+            rows,
+            f"Ressources Découvertes ({len(results)} total)"
+        )
+
+        # Compteurs par code
+        from collections import Counter
+        counts = Counter(status for _, status in results)
+        count_rows = [(str(code), str(n), self._status_label(code)) for code, n in sorted(counts.items())]
+        self.style.print_table(["Code HTTP", "Occurrences", "Signification"], count_rows, "Répartition")
+
+    @staticmethod
+    def _status_label(status: int) -> str:
+        """Retourne une description courte d'un code HTTP."""
+        labels = {
+            200: "✓ Accessible",
+            201: "✓ Créé",
+            204: "✓ Pas de contenu",
+            301: "→ Redirection permanente",
+            302: "→ Redirection temporaire",
+            307: "→ Redirection temporaire",
+            308: "→ Redirection permanente",
+            401: "🔐 Authentification requise",
+            403: "⛔ Accès interdit",
+            405: "⚠ Méthode non autorisée",
+            500: "💥 Erreur serveur",
+        }
+        return labels.get(status, "?")
+
+    # ─────────────────────────────────────────────
+    # EXPORT
+    # ─────────────────────────────────────────────
+
+    def export_results(self, results: List[Tuple[str, int]], target_url: str,
+                       fmt: str = "json") -> Optional[str]:
+        """
+        Exporte les résultats en JSON ou CSV.
+
+        Args:
+            results   : Liste des tuples (url, status)
+            target_url: URL cible (utilisée pour nommer le fichier)
+            fmt       : "json" ou "csv"
+
+        Returns:
+            Chemin du fichier exporté, ou None si échec.
+        """
+        if not results:
+            self.style.notify_warning("Aucun résultat à exporter.")
+            return None
+
+        os.makedirs(DEFAULT_EXPORT_DIR, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        # Nettoyage du domaine pour le nom de fichier
+        domain = urlparse(target_url).netloc.replace(":", "_").replace(".", "_")
+        filename = os.path.join(DEFAULT_EXPORT_DIR, f"urlenum_{domain}_{timestamp}.{fmt}")
+
+        try:
+            if fmt == "json":
+                data = [{"url": url, "status": status, "label": self._status_label(status)}
+                        for url, status in results]
+                with open(filename, "w", encoding="utf-8") as f:
+                    json.dump({"target": target_url, "scan_date": timestamp,
+                               "total": len(results), "results": data}, f, indent=2)
+
+            elif fmt == "csv":
+                with open(filename, "w", newline="", encoding="utf-8") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(["URL", "Code HTTP", "Signification"])
+                    for url, status in results:
+                        writer.writerow([url, status, self._status_label(status)])
+            else:
+                self.style.notify_error(f"Format non supporté : {fmt}")
+                return None
+
+            self.style.notify_success(f"Export : {filename}")
+            return filename
+
+        except OSError as e:
+            self.style.notify_error(f"Impossible d'écrire l'export : {e}")
+            return None
+
+    # ─────────────────────────────────────────────
+    # BOUCLE INTERACTIVE
+    # ─────────────────────────────────────────────
+
+    def run(self) -> None:
+        """Boucle d'exécution interactive."""
+        self.style.print_banner()
+
+        try:
+            target = input("\nURL cible (ex: https://target.com) : ").strip()
+            wordlist = input("Dictionnaire (laisser vide = liste intégrée) : ").strip() or None
+            threads_input = input(f"Threads (défaut: {self.threads}) : ").strip()
+            if threads_input.isdigit():
+                self.threads = min(int(threads_input), 100)
+
+            results = self.scan(target, wordlist_path=wordlist)
+            self.display_results(results)
+
+            if results:
+                export = input("\nExporter les résultats ? (json/csv/non) [json] : ").strip().lower()
+                if export in ("json", "csv"):
+                    self.export_results(results, target, fmt=export)
+                elif export in ("", "json"):
+                    self.export_results(results, target, fmt="json")
+
+        except KeyboardInterrupt:
+            print()
+            self.style.notify_info("Session terminée.")
+
+        self.style.print_session_summary()
+
+
 if __name__ == "__main__":
-    try:
-        scanner = UrlEnum()
-        print("\n--- TEST : Web Directory Scanner (Penops) ---")
-        
-        # Demande de l'URL
-        url_input = input("Entrez l'URL cible (ex: google.com) > ").strip()
-        
-        if url_input:
-            # Correction automatique du protocole
-            if not url_input.startswith("http"):
-                url_input = "http://" + url_input
-                
-            # Demande de wordlist
-            wordlist_input = input("Chemin vers une wordlist (Entrée pour défaut) > ").strip()
-            wordlist = wordlist_input if wordlist_input else None
-            
-            # Action !
-            found = scanner.scan(url_input, wordlist)
-            scanner.display_results(found)
-            
-        else:
-            scanner.style.notify_error("URL manquante.")
-            
-    except KeyboardInterrupt:
-
-        print("\n[!] Arrêt par l'utilisateur.")
+    scanner = UrlEnum(threads=20, timeout=5.0, rotate_ua=True, debug=False)
+    scanner.run()

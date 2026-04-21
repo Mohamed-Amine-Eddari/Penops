@@ -1,173 +1,247 @@
 """
 Module: hashcracker.py
-Description: Outil de cassage de mots de passe par dictionnaire (Brute-force).
-             Supporte les algorithmes : MD5, SHA1, SHA256.
-             Fait partie du framework Penops.
+Description: Moteur de crack hors-ligne multi-coeurs (dictionnaire + mangling).
+
+REFACTOR v2:
+  - Multiprocessing (ProcessPoolExecutor) pour contourner le GIL.
+  - Batch-processing : lookup O(1) sur un Set de hashs cibles.
+  - Support NTLM (MD4/UTF-16LE), salts, et règles de mangling.
+  - API rétro-compatible : .crack() accepte soit un str, soit List[str].
+  - Fix : NTLM non confondu avec MD5 (longueur identique — override explicite).
 """
 
-import sys      # Interaction système (pour afficher la progression et gérer la sortie)
-import os       # Interaction avec le système de fichiers (vérifier si la wordlist existe)
-import hashlib  # Bibliothèque standard contenant les algo de hachage (md5, sha1, etc.)
-import time     # Gestion du temps (pour chronométrer la vitesse du crack)
-from tool_style import ToolStyle
+import os
+import sys
+import time
+import hashlib
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from typing import List, Set, Dict, Tuple, Optional, Generator, Union
+
+try:
+    from tool_style import ToolStyle
+except ImportError:
+    class ToolStyle:  # Fallback minimal
+        def notify_info(self, m): print(f"[*] {m}")
+        def notify_success(self, m): print(f"[+] {m}")
+        def notify_warning(self, m): print(f"[!] {m}")
+        def notify_error(self, m): print(f"[-] {m}")
+
+
+# ─────────────────────────────────────────────────────────────
+# WORKER (niveau module pour la sérialisation multiprocessing)
+# ─────────────────────────────────────────────────────────────
+
+def _mangle(word: str) -> Generator[str, None, None]:
+    """Règles de mutation simples — à étendre selon besoin."""
+    yield word
+    yield word.capitalize()
+    yield word.upper()
+    yield word + "1"
+    yield word + "123"
+    yield word + "!"
+    yield word + "2024"
+
+
+def _crack_worker(batch: List[str], targets: Set[str], algo: str,
+                  salt: Optional[bytes], mangling: bool) -> List[Tuple[str, str]]:
+    """
+    Exécuté dans chaque process : calcule les hashs du batch et
+    retourne les collisions trouvées.
+    """
+    found: List[Tuple[str, str]] = []
+    is_ntlm = (algo == "ntlm")
+
+    for base in batch:
+        candidates = _mangle(base) if mangling else [base]
+
+        for word in candidates:
+            try:
+                encoded = word.encode("utf-16le") if is_ntlm else word.encode("utf-8")
+            except UnicodeEncodeError:
+                continue
+
+            # Variantes avec/sans sel
+            payloads = [encoded + salt, salt + encoded] if salt else [encoded]
+
+            for payload in payloads:
+                algo_name = "md4" if is_ntlm else algo
+                try:
+                    h = hashlib.new(algo_name, payload).hexdigest()
+                except ValueError:
+                    # Algo non supporté par l'OpenSSL système (ex: MD4 sur récents)
+                    return found
+
+                if h in targets:
+                    found.append((h, word))
+    return found
+
+
+# ─────────────────────────────────────────────────────────────
+# CLASSE PRINCIPALE
+# ─────────────────────────────────────────────────────────────
 
 class HashCracker:
-    """
-    Classe principale pour l'attaque de hashs.
-    Elle compare un hash cible (inconnu) avec les hashs calculés à la volée
-    à partir d'une liste de mots (dictionnaire).
-    """
+    """Cassage de hashs par dictionnaire, multi-coeurs, avec mangling optionnel."""
 
-    def __init__(self):
-        # Charge le module de style pour l'affichage (couleurs, bannières)
+    def __init__(self, batch_size: int = 50_000) -> None:
         self.style = ToolStyle()
+        self.cpu_cores = max(1, multiprocessing.cpu_count() - 1)  # 1 core libre pour l'OS
+        self.batch_size = batch_size
 
-    def identify_hash_type(self, hash_str):
-        """
-        [Fonction Utilitaire]
-        Tente de deviner l'algorithme utilisé en comptant simplement les caractères du hash.
-        C'est une méthode rapide (Heuristique) mais qui peut parfois se tromper.
-        
-        Rappel des longueurs standards (en hexadécimal) :
-        - MD5    = 32 caractères (128 bits)
-        - SHA1   = 40 caractères (160 bits)
-        - SHA256 = 64 caractères (256 bits)
-        """
-        length = len(hash_str)
-        if length == 32:
-            return "md5"
-        elif length == 40:
-            return "sha1"
-        elif length == 64:
-            return "sha256"
-        else:
-            return "Inconnu"
+    # ─────────────────────────────────────────────
+    # HEURISTIQUE DE TYPE
+    # ─────────────────────────────────────────────
 
-    def crack(self, target_hash, wordlist_path, algorithm="auto"):
+    @staticmethod
+    def identify_hash_type(hash_str: str) -> str:
         """
-        [Coeur du Programme]
-        Lit un fichier dictionnaire ligne par ligne, hache chaque mot et le compare.
-        
+        Devine l'algorithme par longueur hex.
+        ⚠ NTLM = 32 chars comme MD5 → override manuel nécessaire.
+        """
+        lengths = {32: "md5", 40: "sha1", 56: "sha224",
+                   64: "sha256", 96: "sha384", 128: "sha512"}
+        return lengths.get(len(hash_str), "unknown")
+
+    # ─────────────────────────────────────────────
+    # LECTURE BATCH
+    # ─────────────────────────────────────────────
+
+    def _read_batches(self, path: str) -> Generator[List[str], None, None]:
+        """Lit la wordlist par blocs (économie RAM sur rockyou.txt et cie)."""
+        batch: List[str] = []
+        # latin-1 évite les crashs sur octets invalides (standard pentest)
+        with open(path, "r", encoding="latin-1") as f:
+            for line in f:
+                w = line.strip()
+                if w:
+                    batch.append(w)
+                if len(batch) >= self.batch_size:
+                    yield batch
+                    batch = []
+            if batch:
+                yield batch
+
+    # ─────────────────────────────────────────────
+    # API PUBLIQUE (rétro-compatible)
+    # ─────────────────────────────────────────────
+
+    def crack(self,
+              targets: Union[str, List[str]],
+              wordlist_path: str,
+              algorithm: str = "auto",
+              salt: Optional[str] = None,
+              use_mangling: bool = False) -> Dict[str, str]:
+        """
+        Lance l'attaque par dictionnaire.
+
         Args:
-            target_hash (str): Le hash que l'on veut casser.
-            wordlist_path (str): Le chemin vers le fichier texte contenant les mots de passe potentiels.
-            algorithm (str): 'auto' pour deviner, sinon 'md5', 'sha1', etc.
+            targets       : Un hash unique (str) ou une liste de hashs (List[str]).
+            wordlist_path : Chemin vers le dictionnaire.
+            algorithm     : 'auto', 'md5', 'sha1', 'sha256', 'sha512', 'ntlm', ...
+            salt          : Chaîne de sel optionnelle (testée en prefix et suffix).
+            use_mangling  : Active les règles de mutation (capitalize, +1, +123, ...).
+
+        Returns:
+            Dict {hash: cleartext} des condensats cassés.
         """
-        # --- 1. CONFIGURATION ET VÉRIFICATIONS ---
-        
-        # Si l'utilisateur laisse "auto", on essaie de deviner l'algo
-        if algorithm == "auto":
-            algo_name = self.identify_hash_type(target_hash)
-            if algo_name == "Inconnu":
-                self.style.notify_error("Impossible de déterminer le type de hash (longueur inconnue).")
-                return None
-        else:
-            algo_name = algorithm.lower()
+        # Normalisation de l'input : str ou List[str] → Set[str]
+        if isinstance(targets, str):
+            targets = [targets]
+        target_set: Set[str] = {h.lower().strip() for h in targets if h.strip()}
 
-        # Affichage des informations de démarrage
-        self.style.notify_info(f"Cible : {target_hash}")
-        self.style.notify_info(f"Algorithme détecté/choisi : {algo_name.upper()}")
-        self.style.notify_info("Démarrage de l'attaque par dictionnaire...")
+        if not target_set:
+            self.style.notify_error("Aucune cible fournie.")
+            return {}
 
-        # Vérification de sécurité : est-ce que cet algo existe vraiment dans la librairie Python ?
-        if not hasattr(hashlib, algo_name):
-            self.style.notify_error(f"Algorithme '{algo_name}' non supporté par hashlib.")
-            return None
+        if not os.path.exists(wordlist_path):
+            self.style.notify_error(f"Wordlist introuvable : {wordlist_path}")
+            return {}
 
-        start_time = time.time() # On lance le chronomètre
-        count = 0
+        # Résolution de l'algo
+        sample = next(iter(target_set))
+        algo = self.identify_hash_type(sample) if algorithm == "auto" else algorithm.lower()
+        if algo == "unknown":
+            self.style.notify_error(
+                "Algorithme indétectable. Forcez-le avec algorithm='md5'/'sha1'/'ntlm'/..."
+            )
+            return {}
+
+        salt_bytes = salt.encode("utf-8") if salt else None
+        cracked: Dict[str, str] = {}
+
+        self.style.notify_info(f"Cibles    : {len(target_set)}")
+        self.style.notify_info(f"Algorithme: {algo.upper()}")
+        self.style.notify_info(f"Workers   : {self.cpu_cores}")
+        self.style.notify_info(f"Mangling  : {'ON' if use_mangling else 'OFF'}")
+        self.style.notify_info("Démarrage de l'attaque...")
+
+        start = time.time()
+        words_tested = 0
 
         try:
-            # --- 2. LECTURE OPTIMISÉE DU FICHIER ---
-            
-            # Pourquoi encoding="latin-1" ? C'est CRUCIAL.
-            # Les grosses wordlists (comme rockyou.txt) contiennent souvent des caractères
-            # bizarres ou binaires qui font planter l'encodage par défaut (utf-8).
-            # "latin-1" accepte de lire n'importe quel octet sans planter le script.
-            with open(wordlist_path, "r", encoding="latin-1") as file:
-                
-                # On lit le fichier ligne par ligne (streaming).
-                # Cela permet de traiter des fichiers de 10 Go sans saturer la mémoire RAM.
-                for line in file:
-                    word = line.strip() # Enlève les espaces et retours à la ligne (\n) à la fin
-                    count += 1
-                    
-                    # --- 3. GESTION DE L'AFFICHAGE ---
-                    # On met à jour l'écran tous les 5000 mots seulement.
-                    # Si on affichait chaque mot, le terminal serait illisible et le script très lent.
-                    if count % 5000 == 0:
-                        # \r (Carriage Return) remet le curseur au début de la ligne pour écraser le texte précédent
-                        sys.stdout.write(f"\r[*] Mots testés : {count} ...")
-                        sys.stdout.flush() # Force l'affichage immédiat
+            with ProcessPoolExecutor(max_workers=self.cpu_cores) as executor:
+                futures = [
+                    executor.submit(_crack_worker, batch, target_set, algo, salt_bytes, use_mangling)
+                    for batch in self._read_batches(wordlist_path)
+                ]
 
-                    # --- 4. CALCUL DU HASH ---
-                    
-                    # hashlib travaille avec des 'bytes', pas des 'string'. On encode donc le mot.
-                    word_bytes = word.encode('utf-8')
-                    
-                    # ASTUCE AVANCÉE : Appel dynamique de fonction.
-                    # getattr(hashlib, "md5") revient à appeler hashlib.md5
-                    # Cela permet d'utiliser la variable 'algo_name' pour choisir quelle fonction lancer.
-                    hasher = getattr(hashlib, algo_name)(word_bytes)
-                    
-                    # .hexdigest() transforme le résultat binaire en chaîne lisible (ex: "5f4dcc3b...")
-                    calculated_hash = hasher.hexdigest()
+                for future in as_completed(futures):
+                    words_tested += self.batch_size  # Approximation
 
-                    # --- 5. COMPARAISON ---
-                    if calculated_hash == target_hash:
-                        # BINGO ! Les hashs correspondent.
-                        duration = time.time() - start_time
-                        sys.stdout.write("\n") # On saute une ligne pour ne pas écrire par-dessus la progression
-                        self.style.notify_success(f"MOT DE PASSE TROUVÉ en {duration:.2f}s !")
-                        self.style.notify_success(f"Hash : {target_hash}")
-                        self.style.notify_success(f"Cleartext (Mot de passe) : {word}")
-                        return word
+                    for h, cleartext in future.result():
+                        if h in target_set:
+                            sys.stdout.write("\n")
+                            duration = time.time() - start
+                            self.style.notify_success(
+                                f"COLLISION en {duration:.2f}s  |  {h}  →  '{cleartext}'"
+                            )
+                            cracked[h] = cleartext
+                            target_set.discard(h)
 
-            # Si on sort de la boucle 'for', c'est qu'on a lu tout le fichier sans trouver de correspondance.
+                    # Feedback live
+                    elapsed = time.time() - start
+                    speed = int(words_tested / elapsed) if elapsed > 0 else 0
+                    sys.stdout.write(
+                        f"\r[*] ~{words_tested:,} testés | {speed:,} H/s | restants: {len(target_set)} "
+                    )
+                    sys.stdout.flush()
+
+                    if not target_set:
+                        executor.shutdown(wait=False, cancel_futures=True)
+                        break
+
             sys.stdout.write("\n")
-            self.style.notify_error(f"Échec. Mot de passe non trouvé dans la liste ({count} mots testés).")
-            return None
 
-        except FileNotFoundError:
-            self.style.notify_error(f"Fichier wordlist introuvable : {wordlist_path}")
-            return None
-        except KeyboardInterrupt:
-            # Gestion propre du CTRL+C pour arrêter le script proprement
-            print("\n[!] Interruption par l'utilisateur.")
-            return None
-        except Exception as e:
-            self.style.notify_error(f"Erreur inattendue : {e}")
-            return None
-
-# --- Zone de Test (Exécuté seulement si on lance ce fichier directement) ---
-if __name__ == "__main__":
-    try:
-        cracker = HashCracker()
-        print("\n--- TEST : Hash Cracker (Penops) ---")
-        
-        # 1. Demande du hash à l'utilisateur
-        target = input("Entrez le HASH à casser : ").strip().lower()
-        
-        if target:
-            # 2. Demande du fichier dictionnaire
-            wlist = input("Chemin de la wordlist (ex: wordlist.txt) : ").strip()
-            
-            # Création automatique d'un fichier de test si l'utilisateur n'a rien
-            # Utile pour vérifier que le script marche sans télécharger de wordlist
-            if not wlist and not os.path.exists("test_wordlist.txt"):
-                print("[*] Création d'une wordlist de test temporaire...")
-                with open("test_wordlist.txt", "w") as f:
-                    f.write("password\n123456\nadmin\nqwerty\nsupersecret\n")
-                wlist = "test_wordlist.txt"
-            
-            if wlist:
-                # Lancement de la méthode principale
-                cracker.crack(target, wlist)
+            if target_set:
+                self.style.notify_warning(f"{len(target_set)} hash(s) non trouvé(s).")
             else:
-                cracker.style.notify_error("Chemin de wordlist manquant.")
-        else:
-            cracker.style.notify_error("Hash manquant.")
+                self.style.notify_success("Tous les condensats ont été cassés.")
 
-    except KeyboardInterrupt:
+        except KeyboardInterrupt:
+            sys.stdout.write("\n")
+            self.style.notify_warning("Interruption utilisateur.")
+        except Exception as e:
+            self.style.notify_error(f"Erreur critique : {e}")
 
-        print("\n[!] Arrêt par l'utilisateur.")
+        return cracked
+
+
+# ─────────────────────────────────────────────────────────────
+# DÉMO
+# ─────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    cracker = HashCracker()
+    # md5("password") et md5("admin123")
+    demo_targets = [
+        "5f4dcc3b5aa765d61d8327deb882cf99",
+        "0192023a7bbd73250516f069df18b500",
+    ]
+    with open("demo_wordlist.txt", "w") as f:
+        f.write("admin\nroot\npassword\nqwerty\n")
+
+    cracker.crack(demo_targets, "demo_wordlist.txt",
+                  algorithm="md5", use_mangling=True)
+
+    os.remove("demo_wordlist.txt")

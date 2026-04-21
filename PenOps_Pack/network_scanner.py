@@ -1,95 +1,172 @@
 """
 Module: network_scanner.py
-Description: Module de découverte réseau utilisant le protocole ARP.
-             Il permet de voir quelles machines sont connectées au même réseau que nous.
-             
-             Principe technique :
-             1. On crée un paquet ARP qui demande "Qui possède l'IP X.X.X.X ?".
-             2. On l'envoie à tout le monde (Broadcast).
-             3. La machine concernée répond avec son adresse MAC.
-            
+Description: Découverte réseau ARP (Layer 2) avec enrichissement DNS multi-threadé.
+
+REFACTOR v2:
+  - Fusion de la version pédagogique et de la version "pro" (ex-networrk-scanner.py).
+  - Ajout de la validation mathématique de la plage IP (ipaddress.ip_network).
+  - Résolution PTR (DNS inverse) parallélisée pour identifier les hôtes.
+  - Lookup vendor OUI optionnel si la librairie 'manuf' est installée.
+  - display_results() utilise print_table() pour un rendu propre.
 """
-import sys
-import os
-import scapy.all as scapy # La librairie suisse-couteau pour le réseau
+
+import socket
+import logging
+import ipaddress
+from concurrent.futures import ThreadPoolExecutor
+from typing import List, Dict
+
+import scapy.all as scapy
 from tool_style import ToolStyle
 
-class NetworkScanner:
-    """
-    Classe chargée de la cartographie du réseau local (LAN).
-    """
-    def __init__(self):
-        self.style = ToolStyle()
+# Bruit Scapy IPv6 supprimé (dépréciation inutile en LAN pentest)
+logging.getLogger("scapy.runtime").setLevel(logging.ERROR)
 
-    def scan(self, ip):
-        """
-        Envoie des requêtes ARP pour découvrir les machines actives.
-        
-        Args:
-            ip (str): La plage IP à scanner (ex: "192.168.1.1/24").
-        
-        Returns:
-            list: Une liste de dictionnaires [{'ip': '...', 'mac': '...'}, ...].
-        """
-        self.style.notify_info(f"Démarrage du scan ARP sur la cible : {ip} ...")
+# Lookup vendor OUI optionnel
+try:
+    from manuf import manuf
+    _OUI_PARSER = manuf.MacParser()
+    _OUI_AVAILABLE = True
+except ImportError:
+    _OUI_PARSER = None
+    _OUI_AVAILABLE = False
+
+
+class NetworkScanner:
+    """Cartographie de réseau local via broadcast ARP."""
+
+    def __init__(self, timeout: int = 2, threads: int = 50) -> None:
+        self.style = ToolStyle()
+        self.timeout = timeout
+        self.threads = threads
+
+        if not _OUI_AVAILABLE:
+            self.style.notify_debug("Librairie 'manuf' absente — lookup vendor désactivé.")
+
+    # ─────────────────────────────────────────────
+    # VALIDATION
+    # ─────────────────────────────────────────────
+
+    @staticmethod
+    def is_valid_network(network: str) -> bool:
+        """Valide la plage CIDR (ex: '192.168.1.0/24')."""
         try:
-            # --- ÉTAPE 1 : CRÉATION DU PAQUET ---
-            # On crée une requête ARP. 'pdst' signifie 'Protocol Destination' (l'IP cible).
-            arp_request = scapy.ARP(pdst=ip)
-            
-            # On crée une trame Ethernet de diffusion (Broadcast).
-            # "ff:ff:ff:ff:ff:ff" est l'adresse MAC universelle signifiant "à tout le monde".
-            broadcast = scapy.Ether(dst="ff:ff:ff:ff:ff:ff")
-            
-            # On combine les deux couches : Ethernet transporte ARP.
-            # Le slash '/' est un opérateur spécial de Scapy pour empiler les couches réseau.
-            arp_request_broadcast = broadcast / arp_request
-            
-            # --- ÉTAPE 2 : ENVOI ET RÉCEPTION ---
-            # srp() = Send and Receive Packets (au niveau couche 2 - Ethernet).
-            # timeout=1 : On attend 1 seconde max pour la réponse.
-            # verbose=False : Pour ne pas polluer l'écran avec le baratin de Scapy.
-            # [0] : On garde seulement la liste des réponses reçues (answered_list).
-            answered_list = scapy.srp(arp_request_broadcast, timeout=1, verbose=False)[0]
-            
-            # --- ÉTAPE 3 : ANALYSE DES RÉPONSES ---
-            clients_list = []
-            
-            # answered_list contient des paires (paquet_envoyé, paquet_reçu).
-            # On s'intéresse à 'element[1]', qui est le paquet reçu (la réponse).
-            for element in answered_list:
-                # psrc = Protocol Source (IP de l'émetteur)
-                # hwsrc = Hardware Source (Adresse MAC de l'émetteur)
-                client_dict = {"ip": element[1].psrc, "mac": element[1].hwsrc}
-                clients_list.append(client_dict)
-                
-            return clients_list
+            ipaddress.ip_network(network, strict=False)
+            return True
+        except ValueError:
+            return False
+
+    # ─────────────────────────────────────────────
+    # ENRICHISSEMENT
+    # ─────────────────────────────────────────────
+
+    @staticmethod
+    def _get_hostname(ip: str) -> str:
+        """Résolution DNS inverse (PTR) — retourne '-' si échec."""
+        try:
+            return socket.gethostbyaddr(ip)[0]
+        except (socket.herror, socket.gaierror, socket.timeout):
+            return "-"
+
+    @staticmethod
+    def _get_vendor(mac: str) -> str:
+        """Identifie le fabricant à partir de l'OUI (3 premiers octets MAC)."""
+        if _OUI_AVAILABLE and _OUI_PARSER:
+            try:
+                vendor = _OUI_PARSER.get_manuf(mac)
+                return vendor or "-"
+            except Exception:
+                return "-"
+        return "-"
+
+    def _enrich(self, clients: List[Dict[str, str]]) -> List[Dict[str, str]]:
+        """Ajoute hostname + vendor en parallèle (threads I/O-bound)."""
+        ips = [c["ip"] for c in clients]
+        with ThreadPoolExecutor(max_workers=self.threads) as pool:
+            hostnames = list(pool.map(self._get_hostname, ips))
+
+        for i, client in enumerate(clients):
+            client["hostname"] = hostnames[i]
+            client["vendor"] = self._get_vendor(client["mac"])
+        return clients
+
+    # ─────────────────────────────────────────────
+    # SCAN
+    # ─────────────────────────────────────────────
+
+    def scan(self, ip_range: str) -> List[Dict[str, str]]:
+        """
+        Envoie un broadcast ARP sur la plage cible et récupère les réponses.
+
+        Args:
+            ip_range : Plage CIDR (ex: '192.168.1.0/24')
+        """
+        if not self.is_valid_network(ip_range):
+            self.style.notify_error(f"Plage réseau invalide : {ip_range}")
+            return []
+
+        self.style.notify_info(f"Broadcast ARP sur {ip_range}...")
+
+        try:
+            # Trame Ethernet broadcast contenant une requête ARP
+            answered = scapy.srp(
+                scapy.Ether(dst="ff:ff:ff:ff:ff:ff") / scapy.ARP(pdst=ip_range),
+                timeout=self.timeout,
+                verbose=False,
+                retry=2,            # Retry utile sur WiFi chargé
+            )[0]
+
+            clients = [
+                {"ip": recv.psrc, "mac": recv.hwsrc}
+                for _, recv in answered
+            ]
+
+            if not clients:
+                return []
+
+            self.style.notify_info(f"Enrichissement DNS pour {len(clients)} hôte(s)...")
+            return self._enrich(clients)
 
         except PermissionError:
-            # Scapy a besoin d'accéder directement à la carte réseau, ce qui exige les droits root.
-            self.style.notify_error("Permission refusée ! Lancez le script en administrateur/root.")
+            self.style.notify_error(
+                "Privilèges insuffisants. Relancez avec sudo/administrateur "
+                "(Scapy a besoin de sockets RAW)."
+            )
             return []
         except Exception as e:
-            self.style.notify_error(f"Erreur inattendue : {str(e)}")
+            self.style.notify_error(f"Erreur de scan ARP : {e}")
             return []
 
-    def display_results(self, results_list):
-        """
-        Affiche proprement la liste des machines trouvées.
-        """
-        if not results_list:
-            self.style.notify_warning("Aucun hôte trouvé.")
+    # ─────────────────────────────────────────────
+    # AFFICHAGE
+    # ─────────────────────────────────────────────
+
+    def display_results(self, results: List[Dict[str, str]]) -> None:
+        """Affiche la carte du réseau triée par IP."""
+        self.style.print_section("CARTE DU RÉSEAU (ARP Discovery)")
+
+        if not results:
+            self.style.notify_warning("Aucun hôte actif détecté.")
             return
-            
-        # Affichage d'un tableau simple
-        print("\nIP Address\t\tMAC Address")
-        print("-----------------------------------------")
-        for client in results_list:
-            print(f"{client['ip']}\t\t{client['mac']}")
-        print("\n")
+
+        # Tri par IP numérique (et non lexicographique)
+        sorted_hosts = sorted(
+            results, key=lambda h: ipaddress.IPv4Address(h["ip"])
+        )
+
+        rows = [
+            (h["ip"], h["mac"], h.get("hostname", "-"), h.get("vendor", "-"))
+            for h in sorted_hosts
+        ]
+        self.style.print_table(
+            headers=["IP", "MAC", "Hostname", "Vendor"],
+            rows=rows,
+            title=f"{len(sorted_hosts)} hôte(s) actif(s)"
+        )
+
 
 if __name__ == "__main__":
     scanner = NetworkScanner()
-    # Pour tester, on peut décommenter la ligne suivante :
-
-    # scanner.scan("192.168.1.1/24")
+    target = input("Plage CIDR (ex: 192.168.1.0/24) > ").strip()
+    if target:
+        scanner.display_results(scanner.scan(target))
