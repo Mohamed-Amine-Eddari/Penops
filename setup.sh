@@ -16,7 +16,7 @@ INSTALL_DIR="/usr/local/lib/$TOOL_NAME"
 BIN_PATH="/usr/local/bin/$TOOL_NAME"
 
 # Le fichier contenant la liste des bibliothèques à installer
-REQUIREMENTS_FILE="requirement.txt"
+REQUIREMENTS_FILE="requirements.txt"
 
 # ==========================================
 # 1. VÉRIFICATION DES DROITS ADMINISTRATEUR
@@ -44,7 +44,7 @@ fi
 # ==========================================
 # 3. INSTALLATION DES DÉPENDANCES
 # ==========================================
-# On vérifie que le fichier requirement.txt est bien présent à côté du script.
+# On vérifie que le fichier requirements.txt est bien présent à côté du script.
 if [[ ! -f "$REQUIREMENTS_FILE" ]]; then
     echo " ERREUR : Le fichier $REQUIREMENTS_FILE est introuvable."
     echo " Assurez-vous qu'il est dans le même dossier que ce script."
