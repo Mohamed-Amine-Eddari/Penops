@@ -32,6 +32,7 @@ from cve_search import CVESearcher
 from cve_scan import VulnScanner
 from hashcracker import HashCracker
 from xss_scanner import XSSScanner
+from pdf_report import PenOpsReportBuilder
 
 
 class PenopsShell:
@@ -39,6 +40,13 @@ class PenopsShell:
 
     def __init__(self):
         self.style = ToolStyle()
+        self.history = {
+            "target": None,
+            "port_scan": None,
+            "vuln_scan": None,
+            "url_enum": None,
+            "xss_scan": None
+        }
 
     @staticmethod
     def clear_screen():
@@ -75,6 +83,8 @@ class PenopsShell:
                 scanner = PortScanner()
                 results = scanner.scan(target, range(1, 1025))
                 scanner.display_results(results, target)
+                self.history["port_scan"] = results
+                self.history["target"] = target
             except KeyboardInterrupt:
                 self.style.notify_warning("Scan interrompu.")
             except Exception as e:
@@ -109,6 +119,14 @@ class PenopsShell:
             scanner = UrlEnum()
             results = scanner.scan(url, wlist)
             scanner.display_results(results)
+            # Formater pour le rapport PDF
+            formatted_results = {
+                "target": url,
+                "found_count": len(results),
+                "results": [{"url": u, "status": s, "label": scanner._status_label(s)} for u, s in results]
+            }
+            self.history["url_enum"] = formatted_results
+            self.history["target"] = url
         self.pause()
 
     def menu_cve_search(self):
@@ -137,6 +155,8 @@ class PenopsShell:
                 scanner = VulnScanner()
                 report = scanner.analyze_target(target)
                 scanner.display_report(report)
+                self.history["vuln_scan"] = report
+                self.history["target"] = target
             except KeyboardInterrupt:
                 self.style.notify_warning("Analyse interrompue.")
         self.pause()
@@ -167,7 +187,41 @@ class PenopsShell:
             if not url.startswith("http"):
                 url = "http://" + url
             scanner = XSSScanner()
-            scanner.scan(url)
+            results = scanner.scan(url)
+            self.history["xss_scan"] = results
+            self.history["target"] = url
+        self.pause()
+
+    def menu_generate_report(self):
+        print("\n--- [10] GÉNÉRATION DU RAPPORT FINAL ---")
+        if not self.history["target"]:
+            self.style.notify_error("Aucune manipulation effectuée sur une cible.")
+            self.pause()
+            return
+
+        target = self.history["target"]
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        output_path = f"reports/report_{target.replace('://', '_').replace('/', '_')}_{timestamp}.pdf"
+
+        self.style.notify_info(f"Préparation du rapport pour {target}...")
+        
+        try:
+            builder = PenOpsReportBuilder(target=target, output_path=output_path)
+            
+            if self.history["port_scan"]:
+                builder.add_port_scan(self.history["port_scan"])
+            if self.history["vuln_scan"]:
+                builder.add_vuln_scan(self.history["vuln_scan"])
+            if self.history["url_enum"]:
+                builder.add_url_enum(self.history["url_enum"])
+            if self.history["xss_scan"]:
+                builder.add_xss_scan(self.history["xss_scan"])
+            
+            path = builder.build()
+            self.style.notify_success(f"Rapport généré avec succès : {path}")
+        except Exception as e:
+            self.style.notify_error(f"Erreur lors de la génération du rapport : {e}")
+        
         self.pause()
 
     # ─────────────────────────────────────────────
@@ -188,6 +242,7 @@ class PenopsShell:
             print("  [7]  VULN  - Scan Automatique (Ports + CVE)")
             print("  [8]  CRACK - Hash Cracker (Multi-coeurs)")
             print("  [9]  WEB   - XSS Scanner")
+            print("  [10] GÉNÉRER RAPPORT FINAL")
             print("  [0]  Quitter")
             print("-" * 50)
 
@@ -204,6 +259,7 @@ class PenopsShell:
                     "7": self.menu_vuln_scan,
                     "8": self.menu_hash_crack,
                     "9": self.menu_xss_scan,
+                    "10": self.menu_generate_report,
                 }
 
                 if choice in dispatch:

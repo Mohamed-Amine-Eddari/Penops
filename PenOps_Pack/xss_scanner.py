@@ -165,14 +165,37 @@ class XSSScanner:
     # ORCHESTRATION
     # ─────────────────────────────────────────────
 
-    def scan(self, url: str) -> int:
-        """Scan complet : params GET + formulaires."""
+    def scan(self, url: str) -> dict:
+        """Scan complet : params GET + formulaires. Retourne un dictionnaire de résultats."""
         self.style.notify_info(f"Analyse XSS sur {url}")
         vulns = 0
+        details = []
 
         # Vecteur 1
         self.style.notify_info("Test des paramètres GET...")
-        vulns += self.test_url_params(url)
+        parsed = urlparse(url)
+        params = parse_qs(parsed.query)
+        if params:
+            for param_name in params:
+                for payload in self.PAYLOADS:
+                    test_params = dict(params)
+                    test_params[param_name] = [payload]
+                    new_query = urlencode(test_params, doseq=True)
+                    test_url = urlunparse((
+                        parsed.scheme, parsed.netloc, parsed.path,
+                        parsed.params, new_query, parsed.fragment,
+                    ))
+                    response = self._safe_get(test_url)
+                    if response and payload in response.text:
+                        self.style.notify_error("XSS DÉTECTÉE (paramètre GET)")
+                        details.append({
+                            "vector": "Paramètre GET",
+                            "url": test_url,
+                            "param": param_name,
+                            "payload": payload
+                        })
+                        vulns += 1
+                        break
 
         # Vecteur 2
         self.style.notify_info("Analyse des formulaires HTML...")
@@ -186,8 +209,11 @@ class XSSScanner:
                 response = self.submit_form(form, url, payload)
                 if response and payload in response.text:
                     self.style.notify_error("XSS DÉTECTÉE (formulaire)")
-                    print(f"    URL     : {response.url}")
-                    print(f"    Payload : {payload}")
+                    details.append({
+                        "vector": "Formulaire HTML",
+                        "url": response.url,
+                        "payload": payload
+                    })
                     vulns += 1
                     break
 
@@ -196,7 +222,13 @@ class XSSScanner:
             self.style.notify_success("Aucune vulnérabilité XSS évidente détectée.")
         else:
             self.style.notify_warning(f"Scan terminé : {vulns} faille(s) détectée(s).")
-        return vulns
+        
+        return {
+            "target": url,
+            "vulnerabilities_found": vulns,
+            "status": "VULNERABLE" if vulns > 0 else "CLEAN",
+            "details": details
+        }
 
 
 if __name__ == "__main__":
