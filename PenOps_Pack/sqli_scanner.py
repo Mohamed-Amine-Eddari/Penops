@@ -150,6 +150,10 @@ class SQLiScanner:
                 self.vulns_found += 1
 
     def scan_forms(self, url: str):
+        """
+        Détecte les formulaires sur la page et injecte des payloads SQLi.
+        Gère les formulaires GET et POST.
+        """
         resp = self._request("GET", url)
         if not resp: return
         
@@ -158,24 +162,33 @@ class SQLiScanner:
         if not forms: return
 
         self.style.notify_info(f"Détection de {len(forms)} formulaire(s)")
-        for i, form in enumerate(forms):
-            action = form.get('action')
+        for i, form in enumerate(forms, 1):
+            action = form.get('action') or ""
             method = form.get('method', 'get').lower()
             target_url = urljoin(url, action)
             
-            inputs = []
-            data = {}
-            for tag in form.find_all(['input', 'textarea']):
+            # Identification de tous les points d'entrée possibles
+            fields = []
+            base_data = {}
+            for tag in form.find_all(['input', 'textarea', 'select', 'button']):
                 name = tag.get('name')
-                if name:
-                    inputs.append(name)
-                    data[name] = tag.get('value', 'test')
+                if not name:
+                    continue
+                
+                tag_type = tag.get('type', '').lower()
+                # On cible les champs de texte et les boutons de soumission (parfois vulnérables)
+                if tag.name in ('textarea', 'select') or tag_type in ('text', 'search', 'submit', ''):
+                    fields.append(name)
+                    base_data[name] = tag.get('value', 'test')
+                else:
+                    base_data[name] = tag.get('value', '')
 
-            self.style.notify_info(f"Form #{i+1} ({method.upper()}) -> {inputs}")
-            for p in inputs:
-                if self.test_error_based(target_url, p, data[p], method, data) or \
-                   self.test_boolean_based(target_url, p, data[p], method, data) or \
-                   self.test_time_based(target_url, p, data[p], method, data):
+            self.style.notify_info(f"Form #{i} ({method.upper()}) -> {target_url}")
+            for p in fields:
+                # On teste les 3 grandes familles d'injection SQL
+                if self.test_error_based(target_url, p, base_data[p], method, base_data) or \
+                   self.test_boolean_based(target_url, p, base_data[p], method, base_data) or \
+                   self.test_time_based(target_url, p, base_data[p], method, base_data):
                     self.vulns_found += 1
 
     def scan(self, url: str) -> dict:

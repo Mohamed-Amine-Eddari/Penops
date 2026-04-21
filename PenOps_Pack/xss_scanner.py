@@ -136,27 +136,31 @@ class XSSScanner:
         return soup.find_all("form") if soup else []
 
     def submit_form(self, form, base_url: str, payload: str) -> Optional[requests.Response]:
-        """Remplit un formulaire avec le payload et le soumet."""
-        action = form.get("action")
+        """
+        Remplit un formulaire avec le payload et le soumet.
+        Gère les URLs relatives et les différents types de champs.
+        """
+        action = form.get("action") or ""
         method = form.get("method", "get").lower()
-        target_url = base_url if not action else requests.compat.urljoin(base_url, action)
+        # Calcul de l'URL cible absolue
+        target_url = urljoin(base_url, action)
 
         data = {}
-        for tag in form.find_all("input"):
+        # On parcourt tous les éléments interactifs du formulaire
+        for tag in form.find_all(["input", "textarea", "select", "button"]):
             name = tag.get("name")
             if not name:
                 continue
-            # Injection dans les champs texte ; on conserve les valeurs par défaut ailleurs
-            if tag.get("type") in ("text", "search", None):
+            
+            tag_type = tag.get("type", "").lower()
+            # Injection dans les champs de texte et les boutons de soumission
+            if tag.name in ("textarea", "select") or tag_type in ("text", "search", "submit", ""):
                 data[name] = payload
             else:
+                # On conserve les valeurs par défaut pour les autres types (checkbox, hidden, etc.)
                 data[name] = tag.get("value", "")
 
-        for textarea in form.find_all("textarea"):
-            name = textarea.get("name")
-            if name:
-                data[name] = payload
-
+        # Exécution de la requête selon la méthode spécifiée (GET ou POST)
         if method == "post":
             return self._safe_post(target_url, data=data)
         return self._safe_get(target_url, params=data)
@@ -166,18 +170,22 @@ class XSSScanner:
     # ─────────────────────────────────────────────
 
     def scan(self, url: str) -> dict:
-        """Scan complet : params GET + formulaires. Retourne un dictionnaire de résultats."""
+        """
+        Scan complet : Analyse des paramètres d'URL (GET) et des formulaires HTML.
+        Retourne un dictionnaire détaillé des vulnérabilités.
+        """
         self.style.notify_info(f"Analyse XSS sur {url}")
         vulns = 0
         details = []
 
-        # Vecteur 1
+        # Vecteur 1 : Injection via les paramètres GET (ex: ?q=payload)
         self.style.notify_info("Test des paramètres GET...")
         parsed = urlparse(url)
         params = parse_qs(parsed.query)
         if params:
             for param_name in params:
                 for payload in self.PAYLOADS:
+                    # On crée une nouvelle requête avec le payload injecté
                     test_params = dict(params)
                     test_params[param_name] = [payload]
                     new_query = urlencode(test_params, doseq=True)
@@ -186,6 +194,7 @@ class XSSScanner:
                         parsed.params, new_query, parsed.fragment,
                     ))
                     response = self._safe_get(test_url)
+                    # Vérification si le payload est reflété tel quel dans la réponse
                     if response and payload in response.text:
                         self.style.notify_error("XSS DÉTECTÉE (paramètre GET)")
                         details.append({
@@ -195,9 +204,9 @@ class XSSScanner:
                             "payload": payload
                         })
                         vulns += 1
-                        break
+                        break # Un seul payload réussi suffit pour confirmer la faille
 
-        # Vecteur 2
+        # Vecteur 2 : Injection via les formulaires HTML (POST/GET)
         self.style.notify_info("Analyse des formulaires HTML...")
         _, soup = self.fetch_page(url)
         forms = self.get_all_forms(soup)
@@ -207,6 +216,7 @@ class XSSScanner:
             self.style.notify_info(f"   Formulaire #{i}...")
             for payload in self.PAYLOADS:
                 response = self.submit_form(form, url, payload)
+                # On vérifie si le payload est présent dans la page de destination
                 if response and payload in response.text:
                     self.style.notify_error("XSS DÉTECTÉE (formulaire)")
                     details.append({

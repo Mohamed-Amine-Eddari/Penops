@@ -117,20 +117,33 @@ class SSTIScanner:
             return
 
         self.style.notify_info(f"Analyse de {len(forms)} formulaire(s) pour SSTI")
-        for i, form in enumerate(forms):
-            action = form.get('action')
+        for i, form in enumerate(forms, 1):
+            action = form.get('action') or "" # Gestion action vide (soumission à la même page)
             method = form.get('method', 'get').lower()
             target_url = urljoin(url, action)
             
-            inputs = []
+            # Recherche exhaustive des champs saisissables
+            fields = []
             base_data = {}
-            for tag in form.find_all(['input', 'textarea']):
+            for tag in form.find_all(['input', 'textarea', 'select', 'button']):
                 name = tag.get('name')
-                if name:
-                    inputs.append(name)
-                    base_data[name] = tag.get('value', 'test')
+                if not name:
+                    continue
+                
+                # On ignore les boutons sans valeur sauf s'ils servent à la soumission
+                tag_type = tag.get('type', '').lower()
+                if tag.name == 'button' and tag_type != 'submit':
+                    continue
+                
+                fields.append(name)
+                # Valeur par défaut : on garde la valeur existante ou on met 'test'
+                base_data[name] = tag.get('value') or 'test'
 
-            for p in inputs:
+            if not fields:
+                continue
+
+            self.style.notify_info(f"   Formulaire #{i} ({method.upper()}) -> {target_url}")
+            for p in fields:
                 for engine, payload in self.PAYLOADS.items():
                     data = base_data.copy()
                     data[p] = payload
@@ -144,8 +157,8 @@ class SSTIScanner:
                     )
                     
                     if self._is_vulnerable(resp, payload):
-                        self.style.notify_error(f"SSTI DÉTECTÉE (Formulaire #{i+1}) - Moteur : {engine}")
-                        print(f"    Action    : {action}")
+                        self.style.notify_error(f"SSTI DÉTECTÉE (Formulaire #{i}) - Moteur : {engine}")
+                        print(f"    URL Cible : {target_url}")
                         print(f"    Champ     : {p}")
                         print(f"    Payload   : {payload}")
                         self.vulns_found += 1
