@@ -7,6 +7,7 @@ REFACTOR v2:
   - Appels alignés avec les nouvelles signatures (display_results, etc.).
   - Blocs try/except plus précis (KeyboardInterrupt distinct des erreurs runtime).
   - Mode mangling exposé dans le menu hash cracker.
+  - Enregistrement universel de l'historique pour le rapport consolidé.
 """
 
 import sys
@@ -31,7 +32,7 @@ from url_enum import UrlEnum
 from cve_search import CVESearcher
 from cve_scan import VulnScanner
 from hashcracker import HashCracker
-from xss_scanner import XSSScanner
+from web_vuln_scanner import WebVulnScanner
 from pdf_report import PenOpsReportBuilder
 
 
@@ -40,12 +41,17 @@ class PenopsShell:
 
     def __init__(self):
         self.style = ToolStyle()
+        # État global de la session pour la génération de rapport
         self.history = {
             "target": None,
+            "network_scan": None,
             "port_scan": None,
-            "vuln_scan": None,
+            "shodan": None,
+            "pass_check": None,
             "url_enum": None,
-            "xss_scan": None
+            "vuln_scan": None,
+            "crack_scan": None,
+            "web_scan": None
         }
 
     @staticmethod
@@ -69,6 +75,10 @@ class PenopsShell:
                 scanner = NetworkScanner()
                 results = scanner.scan(target)
                 scanner.display_results(results)
+                # Sauvegarde pour le rapport
+                self.history["network_scan"] = results
+                if not self.history["target"]:
+                    self.history["target"] = target
             except KeyboardInterrupt:
                 self.style.notify_warning("Scan interrompu.")
             except Exception as e:
@@ -97,7 +107,10 @@ class PenopsShell:
         if scanner.authenticate():
             target = input("IP cible > ").strip()
             if target:
-                scanner.scan_ip(target)
+                res = scanner.scan_ip(target)
+                if res:
+                    self.history["shodan"] = res
+                    self.history["target"] = target
         self.pause()
 
     def menu_pass_check(self):
@@ -107,6 +120,8 @@ class PenopsShell:
             checker = BreachChecker()
             count = checker.check_password(pwd)
             checker.display_results(pwd, count)
+            # Enregistrement du résultat
+            self.history["pass_check"] = {"password": pwd, "count": count, "pwned": count > 0}
         self.pause()
 
     def menu_url_enum(self):
@@ -177,29 +192,41 @@ class PenopsShell:
 
         mangling = input("Activer mangling (capitalize, +1, +123...) ? [o/N] > ").strip().lower() == "o"
         cracker = HashCracker()
-        cracker.crack(target_hash, wlist, use_mangling=mangling)
+        results = cracker.crack(target_hash, wlist, use_mangling=mangling)
+        
+        # Enregistrement pour le rapport (récupère le premier résultat si existant)
+        if results and target_hash in results:
+            self.history["crack_scan"] = {"hash": target_hash, "plain": results[target_hash], "status": "SUCCESS"}
+        else:
+            self.history["crack_scan"] = {"hash": target_hash, "plain": "N/A", "status": "FAILED"}
+            
         self.pause()
 
-    def menu_xss_scan(self):
-        print("\n--- [9] SCANNER XSS ---")
+    def menu_web_scan(self):
+        print("\n--- [9] SCANNER WEB COMPLET (XSS, SQLi, SSTI) ---")
         url = input("URL cible > ").strip()
         if url:
             if not url.startswith("http"):
                 url = "http://" + url
-            scanner = XSSScanner()
-            results = scanner.scan(url)
-            self.history["xss_scan"] = results
-            self.history["target"] = url
+            try:
+                scanner = WebVulnScanner()
+                results = scanner.scan(url)
+                self.history["web_scan"] = results
+                self.history["target"] = url
+            except KeyboardInterrupt:
+                self.style.notify_warning("Scan interrompu.")
+            except Exception as e:
+                self.style.notify_error(f"Erreur : {e}")
         self.pause()
 
     def menu_generate_report(self):
         print("\n--- [10] GÉNÉRATION DU RAPPORT FINAL ---")
-        if not self.history["target"]:
-            self.style.notify_error("Aucune manipulation effectuée sur une cible.")
+        if not self.history["target"] and not any(v for k,v in self.history.items() if k != "target" and v):
+            self.style.notify_error("Aucune manipulation effectuée. Impossible de générer un rapport.")
             self.pause()
             return
 
-        target = self.history["target"]
+        target = self.history["target"] or "PenOps_Target"
         timestamp = time.strftime("%Y%m%d_%H%M%S")
         output_path = f"reports/report_{target.replace('://', '_').replace('/', '_')}_{timestamp}.pdf"
 
@@ -208,14 +235,14 @@ class PenopsShell:
         try:
             builder = PenOpsReportBuilder(target=target, output_path=output_path)
             
-            if self.history["port_scan"]:
-                builder.add_port_scan(self.history["port_scan"])
-            if self.history["vuln_scan"]:
-                builder.add_vuln_scan(self.history["vuln_scan"])
-            if self.history["url_enum"]:
-                builder.add_url_enum(self.history["url_enum"])
-            if self.history["xss_scan"]:
-                builder.add_xss_scan(self.history["xss_scan"])
+            # Transfert de la session entière au Builder
+            if self.history["network_scan"]: builder.add_network_scan(self.history["network_scan"])
+            if self.history["port_scan"]:    builder.add_port_scan(self.history["port_scan"])
+            if self.history["shodan"]:       builder.add_shodan_osint(self.history["shodan"])
+            if self.history["pass_check"]:   builder.add_pass_check(self.history["pass_check"])
+            if self.history["url_enum"]:     builder.add_url_enum(self.history["url_enum"])
+            if self.history["web_scan"]:     builder.add_web_scan(self.history["web_scan"])
+            if self.history["crack_scan"]:   builder.add_crack_res(self.history["crack_scan"])
             
             path = builder.build()
             self.style.notify_success(f"Rapport généré avec succès : {path}")
@@ -241,7 +268,7 @@ class PenopsShell:
             print("  [6]  VULN  - Recherche CVE (NVD v2)")
             print("  [7]  VULN  - Scan Automatique (Ports + CVE)")
             print("  [8]  CRACK - Hash Cracker (Multi-coeurs)")
-            print("  [9]  WEB   - XSS Scanner")
+            print("  [9]  WEB   - Scanner Complet (XSS, SQLi, SSTI)")
             print("  [10] GÉNÉRER RAPPORT FINAL")
             print("  [0]  Quitter")
             print("-" * 50)
@@ -258,7 +285,7 @@ class PenopsShell:
                     "6": self.menu_cve_search,
                     "7": self.menu_vuln_scan,
                     "8": self.menu_hash_crack,
-                    "9": self.menu_xss_scan,
+                    "9": self.menu_web_scan,
                     "10": self.menu_generate_report,
                 }
 
