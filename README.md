@@ -4,8 +4,13 @@ Framework CLI modulaire regroupant des outils de reconnaissance, d'audit web et 
 
 ## Installation
 
+Clone the repository
+
 ```bash
-pip install -r requirements.txt
+git clone https://github.com/HAITAMELKAZBARI/PENTEST_TOOLKIT/
+cd PENTEST_TOOLKIT/
+chmod +x setup.sh
+chmod +x setup.sh
 ```
 
 Pour les scans ARP (`[1]`), lancer en root/admin :
