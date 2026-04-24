@@ -1,4 +1,4 @@
-# PenOps v3 — Pentest Toolkit
+# PenOps v2 — Pentest Toolkit
 
 Framework CLI modulaire couvrant l'intégralité d'un test d'intrusion : reconnaissance, audit web, exploitation, post-exploitation et rapport PDF.
 

@@ -13,7 +13,7 @@ AJOUT v2.2 — Usage Tracker:
   - Chaque utilisation d'outil est loggée dans logs/usage_log.json.
   - Enregistrement : timestamp, outil, cible, statut (success/error/interrupted), durée, résumé.
 
-AJOUT v3.0 — Post-Exploitation Suite:
+AJOUT v2.3 — Post-Exploitation Suite:
   - [12] SESSION SSH — Connexion paramiko vers la cible
   - [13] EXPLOITATION — Suggestions d'exploit par CVE (MSF, searchsploit, payloads)
   - [14] ENUM LOCAL   — Énumération post-exploit (LinPEAS/WinPEAS, SUID, sudo…)
@@ -35,7 +35,7 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 if current_dir not in sys.path:
     sys.path.insert(0, current_dir)
 
-print("[*] Initialisation du framework PenOps v3...")
+print("[*] Initialisation du framework PenOps v2...")
 
 from tool_style       import ToolStyle
 from network_scanner  import NetworkScanner
