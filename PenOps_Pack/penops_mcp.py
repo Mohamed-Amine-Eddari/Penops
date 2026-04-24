@@ -23,8 +23,10 @@ Usage Claude Desktop (claude_desktop_config.json) :
 
 import os
 import sys
+import io
 import json
 import asyncio
+import contextlib
 from typing import Optional, List
 
 # ─── Résolution des chemins (même pattern que main.py) ─────────────────────
@@ -77,6 +79,22 @@ def _err(msg: str) -> str:
     return json.dumps({"error": msg})
 
 
+@contextlib.contextmanager
+def _silence():
+    """
+    Redirige stdout ET stderr vers un buffer temporaire pendant l'appel.
+
+    Pourquoi : en transport MCP stdio, stdout est le canal de communication
+    avec Claude Desktop. Tout print() émis par les modules sous-jacents
+    (tableaux, barres de progression, logs) corromprait le protocole JSON-RPC.
+    Sur Windows (cp1252), les caractères Unicode (✓, →, etc.) provoquent en plus
+    une UnicodeEncodeError. Ce context manager isole proprement les deux problèmes.
+    """
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        yield
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # OUTIL 1 — SCAN RÉSEAU ARP
 # ═══════════════════════════════════════════════════════════════════════════
@@ -98,16 +116,7 @@ class NetworkScanInput(BaseModel):
     )
 
 
-@mcp.tool(
-    name="penops_network_scan",
-    annotations={
-        "title": "Scan Réseau ARP (Layer 2)",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": True,
-    },
-)
+@mcp.tool(name="penops_network_scan")
 async def penops_network_scan(params: NetworkScanInput) -> str:
     """
     Découverte des hôtes actifs sur un réseau local via broadcast ARP.
@@ -126,8 +135,9 @@ async def penops_network_scan(params: NetworkScanInput) -> str:
         return _err("Scapy non disponible dans cet environnement. Installez-le : pip install scapy")
 
     def _run():
-        scanner = NetworkScanner(timeout=params.timeout)
-        return scanner.scan(params.ip_range)
+        with _silence():
+            scanner = NetworkScanner(timeout=params.timeout)
+            return scanner.scan(params.ip_range)
 
     try:
         results = await asyncio.to_thread(_run)
@@ -166,16 +176,7 @@ class PortScanInput(BaseModel):
         return v
 
 
-@mcp.tool(
-    name="penops_port_scan",
-    annotations={
-        "title": "Scan de Ports TCP + Banner Grabbing",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": True,
-    },
-)
+@mcp.tool(name="penops_port_scan")
 async def penops_port_scan(params: PortScanInput) -> str:
     """
     Scanne une plage de ports TCP en parallèle (multi-thread).
@@ -192,9 +193,10 @@ async def penops_port_scan(params: PortScanInput) -> str:
         JSON: {target, ports_scanned, open_count, open_ports: [{port, service, version, banner}]}
     """
     def _run():
-        scanner = PortScanner(timeout=params.timeout)
-        ports   = range(params.port_start, params.port_end + 1)
-        return scanner.scan(params.target, ports)
+        with _silence():
+            scanner = PortScanner(timeout=params.timeout)
+            ports   = range(params.port_start, params.port_end + 1)
+            return scanner.scan(params.target, ports)
 
     try:
         results = await asyncio.to_thread(_run)
@@ -222,16 +224,7 @@ class CveByIdInput(BaseModel):
     )
 
 
-@mcp.tool(
-    name="penops_cve_by_id",
-    annotations={
-        "title": "Recherche CVE par identifiant (NVD v2)",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": True,
-    },
-)
+@mcp.tool(name="penops_cve_by_id")
 async def penops_cve_by_id(params: CveByIdInput) -> str:
     """
     Récupère les détails complets d'une CVE depuis la base NVD officielle (NIST).
@@ -244,7 +237,9 @@ async def penops_cve_by_id(params: CveByIdInput) -> str:
         JSON: {id, summary, Published, cvss} ou {"error": ...} si introuvable
     """
     def _run():
-        return CVESearcher().search_by_id(params.cve_id)
+        # CVESearcher affiche les messages de rate-limit NVD (1 req/6s sans clé API)
+        with _silence():
+            return CVESearcher().search_by_id(params.cve_id)
 
     try:
         result = await asyncio.to_thread(_run)
@@ -276,16 +271,7 @@ class CveByProductInput(BaseModel):
     )
 
 
-@mcp.tool(
-    name="penops_cve_by_product",
-    annotations={
-        "title": "Recherche CVE par produit (NVD v2)",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": True,
-    },
-)
+@mcp.tool(name="penops_cve_by_product")
 async def penops_cve_by_product(params: CveByProductInput) -> str:
     """
     Recherche les CVE associées à un produit ou une version dans la base NVD.
@@ -301,7 +287,9 @@ async def penops_cve_by_product(params: CveByProductInput) -> str:
         JSON: {keyword, count, results: [{id, summary, Published, cvss}]}
     """
     def _run():
-        return CVESearcher().search_by_product(params.keyword, limit=params.limit)
+        # CVESearcher peut afficher des messages de rate-limit NVD → silence obligatoire
+        with _silence():
+            return CVESearcher().search_by_product(params.keyword, limit=params.limit)
 
     try:
         results = await asyncio.to_thread(_run)
@@ -335,16 +323,7 @@ class VulnScanInput(BaseModel):
     )
 
 
-@mcp.tool(
-    name="penops_vuln_scan",
-    annotations={
-        "title": "Scan de vulnérabilités automatique (Ports + CVE)",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": False,   # Peut varier selon l'état du réseau
-        "openWorldHint": True,
-    },
-)
+@mcp.tool(name="penops_vuln_scan")
 async def penops_vuln_scan(params: VulnScanInput) -> str:
     """
     Orchestration complète : scan des ports TCP avec banner grabbing,
@@ -361,8 +340,10 @@ async def penops_vuln_scan(params: VulnScanInput) -> str:
         JSON: {target, summary: {ports, cves, critical}, details: [...]}
     """
     def _run():
-        scanner = VulnScanner()
-        return scanner.analyze_target(params.target, port_range=range(1, params.port_end + 1))
+        # VulnScanner orchestre PortScanner + CVESearcher, tous deux verbeux → silence global
+        with _silence():
+            scanner = VulnScanner()
+            return scanner.analyze_target(params.target, port_range=range(1, params.port_end + 1))
 
     try:
         report = await asyncio.to_thread(_run)
@@ -420,16 +401,7 @@ class UrlEnumInput(BaseModel):
     )
 
 
-@mcp.tool(
-    name="penops_url_enum",
-    annotations={
-        "title": "Énumération de répertoires HTTP (DirBuster)",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": True,
-    },
-)
+@mcp.tool(name="penops_url_enum")
 async def penops_url_enum(params: UrlEnumInput) -> str:
     """
     Brute-force de répertoires et fichiers HTTP/HTTPS.
@@ -445,8 +417,11 @@ async def penops_url_enum(params: UrlEnumInput) -> str:
         JSON: {target, found_count, results: [{url, status, label}]}
     """
     def _run():
-        scanner = UrlEnum(threads=params.threads)
-        results = scanner.scan(params.url, params.wordlist_path)
+        # UrlEnum affiche des tableaux Rich avec des caractères Unicode (✓, →)
+        # qui plantent sur le codec cp1252 de Windows et corrompent le canal stdio MCP
+        with _silence():
+            scanner = UrlEnum(threads=params.threads)
+            results = scanner.scan(params.url, params.wordlist_path)
         return [
             {"url": url, "status": status, "label": scanner._status_label(status)}
             for url, status in results
@@ -478,16 +453,7 @@ class XssScanInput(BaseModel):
     )
 
 
-@mcp.tool(
-    name="penops_xss_scan",
-    annotations={
-        "title": "Scanner XSS (Reflected)",
-        "readOnlyHint": False,   # Envoie des requêtes avec payloads
-        "destructiveHint": False,
-        "idempotentHint": False,
-        "openWorldHint": True,
-    },
-)
+@mcp.tool(name="penops_xss_scan")
 async def penops_xss_scan(params: XssScanInput) -> str:
     """
     Teste les vulnérabilités XSS reflected sur deux vecteurs :
@@ -506,13 +472,11 @@ async def penops_xss_scan(params: XssScanInput) -> str:
         JSON: {target, vulnerabilities_found, details: [{vector, url, param?, payload}]}
     """
     def _run():
-        if not params.url.startswith("http"):
-            url = "http://" + params.url
-        else:
-            url = params.url
-        scanner = XSSScanner()
-        count = scanner.scan(url)
-        return count
+        # XSSScanner affiche chaque payload tenté → silence pour préserver le canal MCP
+        with _silence():
+            url = params.url if params.url.startswith("http") else "http://" + params.url
+            scanner = XSSScanner()
+            return scanner.scan(url)
 
     try:
         count = await asyncio.to_thread(_run)
@@ -540,16 +504,7 @@ class BreachCheckInput(BaseModel):
     )
 
 
-@mcp.tool(
-    name="penops_breach_check",
-    annotations={
-        "title": "Vérification de mot de passe (HaveIBeenPwned)",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": True,
-    },
-)
+@mcp.tool(name="penops_breach_check")
 async def penops_breach_check(params: BreachCheckInput) -> str:
     """
     Vérifie si un mot de passe a été exposé dans des fuites publiques.
@@ -563,7 +518,9 @@ async def penops_breach_check(params: BreachCheckInput) -> str:
         JSON: {status: "PWNED"|"CLEAN"|"ERROR", breach_count, risk_level, recommendation}
     """
     def _run():
-        return BreachChecker().check_password(params.password)
+        # BreachChecker peut imprimer des messages de statut réseau
+        with _silence():
+            return BreachChecker().check_password(params.password)
 
     try:
         count = await asyncio.to_thread(_run)
@@ -624,16 +581,7 @@ class HashCrackInput(BaseModel):
     )
 
 
-@mcp.tool(
-    name="penops_hash_crack",
-    annotations={
-        "title": "Crack de Hash par dictionnaire (multi-coeurs)",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    },
-)
+@mcp.tool(name="penops_hash_crack")
 async def penops_hash_crack(params: HashCrackInput) -> str:
     """
     Attaque par dictionnaire multi-coeurs sur un ou plusieurs hashs.
@@ -653,15 +601,16 @@ async def penops_hash_crack(params: HashCrackInput) -> str:
         JSON: {target_hash, found, cleartext?, algorithm_detected, duration_hint}
     """
     def _run():
-        cracker = HashCracker()
-        result = cracker.crack(
-            targets=params.target_hash,
-            wordlist_path=params.wordlist_path,
-            algorithm=params.algorithm,
-            salt=params.salt,
-            use_mangling=params.use_mangling,
-        )
-        return result
+        # HashCracker affiche sa progression (mots testés, taux) → silence obligatoire
+        with _silence():
+            cracker = HashCracker()
+            return cracker.crack(
+                targets=params.target_hash,
+                wordlist_path=params.wordlist_path,
+                algorithm=params.algorithm,
+                salt=params.salt,
+                use_mangling=params.use_mangling,
+            )
 
     try:
         cracked = await asyncio.to_thread(_run)
@@ -727,16 +676,7 @@ class ShodanQueryInput(BaseModel):
     )
 
 
-@mcp.tool(
-    name="penops_shodan_ip",
-    annotations={
-        "title": "OSINT Shodan — Analyse d'une IP publique",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": True,
-    },
-)
+@mcp.tool(name="penops_shodan_ip")
 async def penops_shodan_ip(params: ShodanScanInput) -> str:
     """
     Récupère les renseignements OSINT Shodan pour une adresse IP publique :
@@ -756,10 +696,12 @@ async def penops_shodan_ip(params: ShodanScanInput) -> str:
         return _err("Librairie 'shodan' absente. Installez-la : pip install shodan")
 
     def _run():
-        scanner = ShodanScanner()
-        if not scanner.authenticate(api_key=params.api_key):
-            return None
-        return scanner.api.host(params.ip) if scanner.api else None
+        # ShodanScanner affiche les messages d'authentification et de statut
+        with _silence():
+            scanner = ShodanScanner()
+            if not scanner.authenticate(api_key=params.api_key):
+                return None
+            return scanner.api.host(params.ip) if scanner.api else None
 
     try:
         host = await asyncio.to_thread(_run)
@@ -792,16 +734,7 @@ async def penops_shodan_ip(params: ShodanScanInput) -> str:
         return _err(f"Erreur Shodan : {e}")
 
 
-@mcp.tool(
-    name="penops_shodan_search",
-    annotations={
-        "title": "OSINT Shodan — Recherche par query",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": True,
-    },
-)
+@mcp.tool(name="penops_shodan_search")
 async def penops_shodan_search(params: ShodanQueryInput) -> str:
     """
     Recherche dans l'index Shodan via une query textuelle.
@@ -824,11 +757,13 @@ async def penops_shodan_search(params: ShodanQueryInput) -> str:
         return _err("Librairie 'shodan' absente. Installez-la : pip install shodan")
 
     def _run():
-        scanner = ShodanScanner()
-        if not scanner.authenticate(api_key=params.api_key):
-            return None, 0
-        matches = scanner.search(params.query, max_results=params.max_results)
-        return matches
+        # Même raison que penops_shodan_ip : messages d'auth Shodan verbeux
+        with _silence():
+            scanner = ShodanScanner()
+            if not scanner.authenticate(api_key=params.api_key):
+                return None, 0
+            matches = scanner.search(params.query, max_results=params.max_results)
+            return matches
 
     try:
         matches = await asyncio.to_thread(_run)
@@ -911,16 +846,7 @@ class PdfReportInput(BaseModel):
     )
 
 
-@mcp.tool(
-    name="penops_generate_report",
-    annotations={
-        "title": "Génération de rapport PDF professionnel",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    },
-)
+@mcp.tool(name="penops_generate_report")
 async def penops_generate_report(params: PdfReportInput) -> str:
     """
     Compile les résultats de un ou plusieurs scans PenOps en un rapport PDF
@@ -952,6 +878,8 @@ async def penops_generate_report(params: PdfReportInput) -> str:
     import datetime as _dt
 
     def _run():
+        # PenOpsReportBuilder (ReportLab) peut émettre des warnings vers stdout
+        # wrappé dans _silence() pour ne pas corrompre le canal stdio MCP
         # ── Résolution du chemin de sortie ──
         if params.output_path:
             out = params.output_path
@@ -998,7 +926,9 @@ async def penops_generate_report(params: PdfReportInput) -> str:
                 "*_json (vuln_scan_json, port_scan_json, url_enum_json, xss_scan_json)."
             )
 
-        path = builder.build()
+        # build() génère le PDF — ReportLab peut imprimer des warnings d'encodage
+        with _silence():
+            path = builder.build()
         size = os.path.getsize(path)
         return path, sections, size
 
