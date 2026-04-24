@@ -25,6 +25,70 @@ sudo python PenOps_Pack/main.py
 
 ---
 
+## Workflow — Pentest d'un site web
+
+Exemple concret sur une cible web autorisée, du début à la fin.
+
+### 1. Découverte
+
+```
+[2] Port Scanner  →  IP de la cible  →  repère les ports ouverts (80, 443, 8080…)
+[5] URL Enum      →  URL de la cible →  découvre /admin, /login, /api, /upload…
+```
+
+### 2. Détection des vulnérabilités web
+
+```
+[9] Web Vuln Scanner  →  http://cible
+```
+
+Lance automatiquement XSS + SQLi + SSTI sur tous les paramètres et formulaires détectés.  
+Résultat : liste des paramètres vulnérables avec type de vulnérabilité et payload qui a fonctionné.
+
+### 3. Recherche de CVEs sur les services
+
+```
+[7] CVE Scan  →  IP de la cible
+```
+
+Enchaîne port scan → extraction des versions → recherche NVD pour chaque service.  
+Résultat : liste CVEs avec score CVSS, description, et vecteur d'attaque.
+
+### 4. Exploitation des CVEs identifiées
+
+```
+[13] Exploit Engine  →  entre le CVE-ID (ex: CVE-2021-44228)
+```
+
+Génère : module Metasploit correspondant + payloads reverse shell prêts à l'emploi (bash, python, nc, PowerShell).
+
+### 5. Crack de credentials (si hash récupéré)
+
+```
+[8] Hash Cracker  →  colle le hash  →  choisis une wordlist
+```
+
+Supporte MD5, SHA-1, SHA-256, SHA-512, NTLM, bcrypt. Mode mangling disponible (leet, suffixes, capitalize).
+
+### 6. Post-exploitation (après accès SSH obtenu)
+
+```
+[12] Shell Session   →  IP / user / password  →  ouvre la session SSH
+[14] Local Enum      →  énumère OS, users, SUID, cron, NFS
+[15] Privesc         →  analyse et donne les vecteurs d'élévation avec commandes exactes
+[16] Data Collection →  exfiltre shadow, clés SSH, .env, credentials AWS → ~/penops_loot/
+[17] Persistence     →  installe un mécanisme de persistance (cron, authorized_keys, systemd…)
+[18] Cover Tracks    →  vide les logs, l'historique bash, supprime les fichiers droppés
+```
+
+### 7. Rapport
+
+```
+[10] PDF Report  →  génère un rapport A4 professionnel avec toutes les phases
+```
+
+---
+
 ## Phase 1 — Reconnaissance `[1] [3] [4]`
 
 Collecte d'informations passive sur la cible avant tout contact direct.
