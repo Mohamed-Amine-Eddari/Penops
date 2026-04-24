@@ -417,6 +417,7 @@ class PenopsShell:
 
         try:
             builder = PenOpsReportBuilder(target=target, output_path=output_path)
+            # ── Reconnaissance ────────────────────────────────────────────
             if self.history["network_scan"]: builder.add_network_scan(self.history["network_scan"])
             if self.history["port_scan"]:    builder.add_port_scan(self.history["port_scan"])
             if self.history["shodan"]:       builder.add_shodan_osint(self.history["shodan"])
@@ -425,6 +426,10 @@ class PenopsShell:
             if self.history["web_scan"]:     builder.add_web_scan(self.history["web_scan"])
             if self.history["crack_scan"]:   builder.add_crack_res(self.history["crack_scan"])
             if self.history["vuln_scan"]:    builder.add_vuln_scan(self.history["vuln_scan"])
+            # ── Post-exploitation ─────────────────────────────────────────
+            if self.history["exploit"]:  builder.add_postex_exploit(self.history["exploit"])
+            if self.history["privesc"]:  builder.add_postex_privesc(self.history["privesc"])
+            if self.history["collect"]:  builder.add_postex_collect(self.history["collect"])
 
             path = builder.build()
             self.style.notify_success(f"Rapport généré avec succès : {path}")

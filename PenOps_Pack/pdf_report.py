@@ -126,18 +126,25 @@ class PenOpsReportBuilder:
             "web"    : None,
             "crack"  : None,
             "vuln"   : None,
+            # Post-exploitation
+            "exploit" : None,
+            "privesc" : None,
+            "collect" : None,
         }
         self._styles = self._build_styles()
 
     # ── Setters ────────────────────────────────────────────────────────────
-    def add_network_scan(self, res): self.data["network"] = res; return self
-    def add_port_scan(self, res):    self.data["ports"]   = res; return self
-    def add_shodan_osint(self, res): self.data["shodan"]  = res; return self
-    def add_pass_check(self, res):   self.data["pass"]    = res; return self
-    def add_url_enum(self, res):     self.data["url"]     = res; return self
-    def add_web_scan(self, res):     self.data["web"]     = res; return self
-    def add_crack_res(self, res):    self.data["crack"]   = res; return self
-    def add_vuln_scan(self, res):    self.data["vuln"]    = res; return self
+    def add_network_scan(self, res):    self.data["network"]  = res; return self
+    def add_port_scan(self, res):       self.data["ports"]    = res; return self
+    def add_shodan_osint(self, res):    self.data["shodan"]   = res; return self
+    def add_pass_check(self, res):      self.data["pass"]     = res; return self
+    def add_url_enum(self, res):        self.data["url"]      = res; return self
+    def add_web_scan(self, res):        self.data["web"]      = res; return self
+    def add_crack_res(self, res):       self.data["crack"]    = res; return self
+    def add_vuln_scan(self, res):       self.data["vuln"]     = res; return self
+    def add_postex_exploit(self, res):  self.data["exploit"]  = res; return self
+    def add_postex_privesc(self, res):  self.data["privesc"]  = res; return self
+    def add_postex_collect(self, res):  self.data["collect"]  = res; return self
 
     # ── Couverture ──────────────────────────────────────────────────────────
     def _build_cover(self) -> List[Any]:
@@ -218,6 +225,10 @@ class PenOpsReportBuilder:
         if self.data["url"]:     story += self._build_url_section()
         if self.data["pass"]:    story += self._build_pass_section()
         if self.data["crack"]:   story += self._build_crack_section()
+        # Post-exploitation
+        if self.data["exploit"]:  story += self._build_exploit_section()
+        if self.data["privesc"]:  story += self._build_privesc_section()
+        if self.data["collect"]:  story += self._build_collect_section()
 
         cover_fn = getattr(self, "_cover_canvas_fn", None)
 
@@ -264,6 +275,19 @@ class PenOpsReportBuilder:
 
         if self.data["network"]:
             metrics.append(("Hôtes réseau",     str(len(self.data["network"])), C_INFO))
+
+        if self.data["exploit"]:
+            msf_count = sum(1 for e in self.data["exploit"] if e.get("msf"))
+            metrics.append(("Exploits MSF",     str(msf_count),  C_CRITICAL if msf_count else C_LOW))
+
+        if self.data["privesc"]:
+            crits = sum(1 for v in self.data["privesc"] if v.get("severity") == "CRITICAL")
+            metrics.append(("Vecteurs privesc", str(len(self.data["privesc"])),
+                            C_CRITICAL if crits else C_HIGH))
+
+        if self.data["collect"]:
+            n_secrets = len(self.data["collect"].get("secrets", []))
+            metrics.append(("Secrets collectés", str(n_secrets), C_CRITICAL if n_secrets else C_LOW))
 
         if not metrics:
             items.append(Paragraph("Aucune donnée disponible.", S["body"]))
@@ -553,6 +577,209 @@ class PenOpsReportBuilder:
         t = Table(rows, colWidths=[8*cm, 5*cm, 5.6*cm])
         t.setStyle(self._table_style())
         items.append(t)
+        return items
+
+    # ── Section : Exploitation CVE → MSF / Payloads ─────────────────────────
+    def _build_exploit_section(self) -> List[Any]:
+        """
+        Affiche les suggestions d'exploit générées par ExploitEngine.analyze().
+
+        Structure attendue de self.data["exploit"] :
+            List[Dict] où chaque dict contient :
+              - cve_id  : str   — identifiant CVE (ex: CVE-2021-44228)
+              - cvss    : float — score CVSS v3 (0.0 à 10.0)
+              - port    : str   — port où la CVE a été détectée
+              - service : str   — nom du service (ex: Apache, OpenSSH)
+              - msf     : dict  — module Metasploit prêt à l'emploi, ou None
+              - sploit  : list  — résultats searchsploit (peut être vide)
+              - payloads: dict  — reverse shells prêts à l'emploi par type
+              - notes   : str   — description courte de la CVE (max 120 chars)
+
+        La liste est déjà triée par CVSS décroissant par ExploitEngine.
+        On tronque à 20 lignes pour éviter un rapport trop long.
+        """
+        items = [self._section_title("POST-EXPLOITATION — SUGGESTIONS D'EXPLOIT")]
+
+        exploits  = self.data["exploit"]
+        msf_count = sum(1 for e in exploits if e.get("msf"))
+
+        # Résumé en haut de section : nombre de CVE analysées et modules MSF dispo
+        col_msf = C_CRITICAL if msf_count else C_LOW
+        items.append(Paragraph(
+            f"CVE analysées : <b>{len(exploits)}</b>  |  "
+            f"Modules MSF disponibles : <font color='{col_msf}'><b>{msf_count}</b></font>",
+            self._styles["body"]
+        ))
+        items.append(Spacer(1, 0.2 * cm))
+
+        # Tableau principal : une ligne par CVE
+        rows = [["CVE", "CVSS", "Port / Service", "Module MSF", "Payload (1er)"]]
+
+        for e in exploits[:20]:
+            # Couleur CVSS selon la sévérité
+            score    = _safe_float(e.get("cvss"))
+            col      = _cvss_color(score)
+            cve_cell = Paragraph(
+                f"<font color='{col}'><b>{_safe_str(e.get('cve_id'))}</b></font>",
+                self._styles["body"]
+            )
+            cvss_disp = f"{score:.1f}" if score else "N/A"
+
+            # Concatène port/service pour économiser de la largeur de colonne
+            port_svc = f"{e.get('port', '?')}/{_safe_str(e.get('service'), maxlen=12)}"
+
+            # Module MSF : on affiche le chemin du module (ex: exploit/multi/misc/...)
+            # Si absent → "—" (la CVE n'est pas dans _MSF_MAP)
+            msf_mod = _safe_str(
+                e.get("msf", {}).get("module") if e.get("msf") else None,
+                default="—", maxlen=40
+            )
+
+            # Payload : on prend le premier disponible dans le dict (bash, python, ps...)
+            payloads  = e.get("payloads") or {}
+            first_key = next(iter(payloads), None)
+            payload_s = _safe_str(payloads.get(first_key, "—"), maxlen=45) if first_key else "—"
+
+            rows.append([cve_cell, cvss_disp, port_svc, msf_mod, payload_s])
+
+        t = Table(rows, colWidths=[3*cm, 1.5*cm, 3.5*cm, 5*cm, 5.6*cm])
+        t.setStyle(self._table_style())
+        items.append(t)
+        return items
+
+    # ── Section : Privilege Escalation ──────────────────────────────────────
+    def _build_privesc_section(self) -> List[Any]:
+        """
+        Affiche les vecteurs privesc identifiés par PrivescEngine.analyze().
+
+        Structure attendue de self.data["privesc"] :
+            List[Dict] où chaque dict contient :
+              - severity : str — CRITICAL / HIGH / MEDIUM / LOW
+              - type     : str — catégorie du vecteur (SUDO_NOPASSWD, SUID_GTFOBIN…)
+              - target   : str — fichier/binaire/service concerné
+              - detail   : str — explication courte du vecteur
+              - command  : str — commande exacte à exécuter pour exploiter
+
+        Les vecteurs sont triés par sévérité décroissante avant affichage.
+        Le tableau est limité à 25 lignes pour rester lisible dans le rapport.
+        """
+        items = [self._section_title("POST-EXPLOITATION — PRIVILEGE ESCALATION")]
+
+        vectors = self.data["privesc"]
+
+        # Retrier ici au cas où les données n'ont pas été triées avant insertion
+        sev_order    = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+        vectors_sorted = sorted(
+            vectors, key=lambda x: sev_order.get(x.get("severity", "LOW"), 9)
+        )
+
+        # Statistiques de synthèse
+        crits = sum(1 for v in vectors if v.get("severity") == "CRITICAL")
+        col_c = C_CRITICAL if crits else C_LOW
+        items.append(Paragraph(
+            f"Vecteurs identifiés : <b>{len(vectors)}</b>  |  "
+            f"Critiques : <font color='{col_c}'><b>{crits}</b></font>",
+            self._styles["body"]
+        ))
+        items.append(Spacer(1, 0.2 * cm))
+
+        # Mapping sévérité → couleur pour les cellules du tableau
+        _sev_col = {
+            "CRITICAL": C_CRITICAL,
+            "HIGH":     C_HIGH,
+            "MEDIUM":   C_MEDIUM,
+            "LOW":      C_LOW,
+        }
+
+        rows = [["Sévérité", "Type", "Cible", "Détail", "Commande"]]
+        for v in vectors_sorted[:25]:
+            sev      = v.get("severity", "?")
+            col      = _sev_col.get(sev, C_LOW)
+            sev_cell = Paragraph(
+                f"<font color='{col}'><b>{sev}</b></font>",
+                self._styles["body"]
+            )
+            rows.append([
+                sev_cell,
+                _safe_str(v.get("type"),    maxlen=22),
+                _safe_str(v.get("target"),  maxlen=30),
+                _safe_str(v.get("detail"),  maxlen=50),
+                _safe_str(v.get("command"), maxlen=55),
+            ])
+
+        t = Table(rows, colWidths=[2*cm, 3.5*cm, 3.5*cm, 4.5*cm, 5.1*cm])
+        t.setStyle(self._table_style())
+        items.append(t)
+        return items
+
+    # ── Section : Collecte Loot & Secrets ───────────────────────────────────
+    def _build_collect_section(self) -> List[Any]:
+        """
+        Affiche le résumé de la collecte de loot réalisée par DataCollector.collect().
+
+        Structure attendue de self.data["collect"] :
+            Dict contenant :
+              - "secrets" : List[Dict]  — credentials extraits par regex
+                  Chaque secret : {"type": str, "value": str, "source": str}
+              - "summary" : Dict        — méta-informations de la collecte
+                  {"target", "platform", "collected": [list_des_clés], "loot_dir"}
+              - "<nom_catégorie>" : str  — contenu brut de chaque fichier collecté
+                  Ex : "shadow" → contenu de /etc/shadow
+
+        Le tableau des secrets est tronqué à 30 entrées.
+        Les valeurs sensibles sont affichées telles quelles dans ce rapport
+        CONFIDENTIEL — à protéger en conséquence.
+        """
+        items = [self._section_title("POST-EXPLOITATION — COLLECTE LOOT & SECRETS")]
+
+        loot    = self.data["collect"]
+        secrets = loot.get("secrets", [])          # credentials extraits
+        summary = loot.get("summary", {})           # méta-données de la session
+
+        collected = summary.get("collected", [])    # liste des catégories collectées
+        loot_dir  = summary.get("loot_dir",  "—")   # chemin du dossier loot local
+
+        col_s = C_CRITICAL if secrets else C_LOW
+        items.append(Paragraph(
+            f"Éléments collectés : <b>{len(collected)}</b>  |  "
+            f"Secrets détectés : <font color='{col_s}'><b>{len(secrets)}</b></font>  |  "
+            f"Loot dir : <i>{_safe_str(loot_dir, maxlen=60)}</i>",
+            self._styles["body"]
+        ))
+        items.append(Spacer(1, 0.2 * cm))
+
+        # ── Tableau 1 : catégories collectées avec taille ──────────────────
+        if collected:
+            items.append(Paragraph("<b>Données exfiltrées :</b>", self._styles["body"]))
+            coll_rows = [["Catégorie", "Taille (chars)"]]
+            for key in collected:
+                val  = loot.get(key)
+                # Calcul de la taille uniquement pour les valeurs texte
+                # (les secrets et summary sont des dicts, pas des strings)
+                size = f"{len(val):,}" if isinstance(val, str) else "—"
+                coll_rows.append([key, size])
+            t1 = Table(coll_rows, colWidths=[8*cm, 10.6*cm])
+            t1.setStyle(self._table_style())
+            items.append(t1)
+            items.append(Spacer(1, 0.3 * cm))
+
+        # ── Tableau 2 : secrets extraits par regex ─────────────────────────
+        if secrets:
+            items.append(Paragraph(
+                f"<b>Secrets extraits ({len(secrets)}) :</b>",
+                self._styles["body"]
+            ))
+            sec_rows = [["Type", "Valeur", "Source"]]
+            for s in secrets[:30]:
+                sec_rows.append([
+                    _safe_str(s.get("type"),   maxlen=18),
+                    _safe_str(s.get("value"),  maxlen=55),
+                    _safe_str(s.get("source"), maxlen=20),
+                ])
+            t2 = Table(sec_rows, colWidths=[3*cm, 10*cm, 5.6*cm])
+            t2.setStyle(self._table_style())
+            items.append(t2)
+
         return items
 
     # ── Helpers visuels ─────────────────────────────────────────────────────
