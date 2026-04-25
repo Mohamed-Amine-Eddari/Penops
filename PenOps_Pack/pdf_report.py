@@ -1,20 +1,21 @@
 """
 Module  : pdf_report.py
-Version : 1.4
+Version : 1.5
 Description : Générateur de rapport PenOps consolidé.
               Récupère les données de TOUS les outils (Scan, OSINT, Web, Crack).
 
-FIXES v1.4 (alignement codebase) :
-  - _build_crack_section   : crash NoneType corrigé (hash/plain peuvent être None)
-  - _build_network_section : ajout colonnes hostname + vendor (ignorées en v1.3)
-  - _build_port_section    : version None → "—" ; bannière tronquée ajoutée
-  - _build_shodan_section  : ports list formatée "80, 443, 22" au lieu de [80,443,22]
-  - _build_web_section     : gestion SECURE (SQLi) ≠ VULNERABLE ; détails XSS affichés
-  - _build_vuln_section    : CVSS "N/A" string affiché correctement (plus de 0.0 fallback)
+UPDATES v1.5 (refonte esthétique) :
+  - Page de garde immersive (fond sombre + bandes accent + classification)
+  - Tableau de bord exécutif (KPI cards) après la cover
+  - Sections numérotées (01., 02., …) avec en-tête plus marqué
+  - Badges colorés (sévérité CVSS, statut Web, statut Crack/Pwned)
+  - Footer paginé sur toutes les pages
+  - Typographie revue (leading, padding cellules, hiérarchie titres)
 """
 
 import os
 import datetime
+from html                        import escape as _html_escape
 from typing import Optional, List, Dict, Any
 
 from reportlab.lib               import colors
@@ -29,7 +30,9 @@ from reportlab.platypus          import (
 
 # ── Palette PenOps ─────────────────────────────────────────────────────────
 C_BG        = colors.HexColor("#0D1117")
+C_BG_DEEP   = colors.HexColor("#070B12")
 C_ACCENT    = colors.HexColor("#00D4FF")
+C_ACCENT_2  = colors.HexColor("#7C4DFF")
 C_CRITICAL  = colors.HexColor("#FF4444")
 C_HIGH      = colors.HexColor("#FF8C00")
 C_MEDIUM    = colors.HexColor("#FFD700")
@@ -37,14 +40,18 @@ C_LOW       = colors.HexColor("#00C853")
 C_INFO      = colors.HexColor("#64B5F6")
 C_WHITE     = colors.white
 C_DARK_ROW  = colors.HexColor("#1A2233")
-C_LIGHT_ROW = colors.HexColor("#F0F4F8")
+C_LIGHT_ROW = colors.HexColor("#F4F7FB")
 C_HEADER_BG = colors.HexColor("#1E3A5F")
+C_HEADER_2  = colors.HexColor("#102A47")
 C_TEXT      = colors.HexColor("#1A1A2E")
-C_SUBTEXT   = colors.HexColor("#555555")
-C_BORDER    = colors.HexColor("#D0D7DE")
+C_SUBTEXT   = colors.HexColor("#5A6473")
+C_MUTED     = colors.HexColor("#8A94A6")
+C_BORDER    = colors.HexColor("#D8DEE7")
+C_CARD_BG   = colors.HexColor("#FFFFFF")
+C_CARD_TINT = colors.HexColor("#EEF3F9")
 
 
-# ── Helper de sécurité ─────────────────────────────────────────────────────
+# ── Helpers ────────────────────────────────────────────────────────────────
 def _safe_str(val, default="—", maxlen=None) -> str:
     """Convertit n'importe quelle valeur en str propre, jamais None."""
     s = str(val).strip() if val is not None else default
@@ -53,6 +60,10 @@ def _safe_str(val, default="—", maxlen=None) -> str:
     if maxlen and len(s) > maxlen:
         s = s[:maxlen] + "…"
     return s
+
+def _esc(val, default="—", maxlen=None) -> str:
+    """Comme _safe_str mais échappe le HTML (sécurise les Paragraph)."""
+    return _html_escape(_safe_str(val, default=default, maxlen=maxlen), quote=True)
 
 def _safe_float(val) -> float:
     """Parse CVSS sans crasher sur 'N/A' ou None."""
@@ -67,30 +78,111 @@ def _cvss_color(score: float):
     if score >= 4.0: return C_MEDIUM
     return C_LOW
 
-def _vuln_status_color(status: str):
-    """Retourne la couleur selon le statut (VULNERABLE / SECURE / CLEAN)."""
-    return C_CRITICAL if status == "VULNERABLE" else C_LOW
+def _cvss_label(score: float) -> str:
+    if score >= 9.0: return "CRITICAL"
+    if score >= 7.0: return "HIGH"
+    if score >= 4.0: return "MEDIUM"
+    if score >  0.0: return "LOW"
+    return "INFO"
 
 
 class _PageTemplate:
+    """Décor canvas : cover fond sombre (page 1) + header/footer (page 2+)."""
+
     def __init__(self, target: str, date_str: str):
         self.target   = target
         self.date_str = date_str
 
     def on_page(self, canvas, doc):
-        if doc.page == 1:
-            return
         canvas.saveState()
+        if doc.page == 1:
+            self._draw_cover(canvas)
+        else:
+            self._draw_header(canvas)
+            self._draw_footer(canvas)
+        canvas.restoreState()
+
+    # --- Cover ------------------------------------------------------------
+    def _draw_cover(self, canvas):
+        w, h = A4
+
+        # Fond sombre intégral
+        canvas.setFillColor(C_BG)
+        canvas.rect(0, 0, w, h, fill=1, stroke=0)
+
+        # Bandes accent top
+        canvas.setFillColor(C_ACCENT)
+        canvas.rect(0, h - 0.35 * cm, w, 0.35 * cm, fill=1, stroke=0)
+        canvas.setFillColor(C_ACCENT_2)
+        canvas.rect(0, h - 0.55 * cm, w * 0.45, 0.18 * cm, fill=1, stroke=0)
+
+        # Bande sombre mate au centre (faux relief)
+        canvas.setFillColor(C_BG_DEEP)
+        canvas.rect(0, h * 0.35, w, h * 0.30, fill=1, stroke=0)
+
+        # Lignes décoratives latérales
+        canvas.setStrokeColor(C_ACCENT)
+        canvas.setLineWidth(0.4)
+        canvas.line(1.2 * cm, h * 0.30, 1.2 * cm, h * 0.70)
+        canvas.line(w - 1.2 * cm, h * 0.30, w - 1.2 * cm, h * 0.70)
+
+        # Tag CONFIDENTIAL (haut droit)
+        canvas.setFillColor(C_CRITICAL)
+        canvas.rect(w - 4.6 * cm, h - 1.6 * cm, 3.2 * cm, 0.55 * cm, fill=1, stroke=0)
+        canvas.setFillColor(C_WHITE)
+        canvas.setFont("Helvetica-Bold", 8)
+        canvas.drawCentredString(w - 3.0 * cm, h - 1.4 * cm, "CONFIDENTIAL")
+
+        # Code rapport (haut gauche)
+        canvas.setFillColor(C_ACCENT)
+        canvas.setFont("Helvetica-Bold", 8)
+        ref = datetime.datetime.now().strftime("PEN-%Y%m%d-%H%M")
+        canvas.drawString(1.4 * cm, h - 1.4 * cm, f"REF · {ref}")
+
+        # Bandes accent bottom
+        canvas.setFillColor(C_ACCENT_2)
+        canvas.rect(w * 0.55, 0.37 * cm, w * 0.45, 0.18 * cm, fill=1, stroke=0)
+        canvas.setFillColor(C_ACCENT)
+        canvas.rect(0, 0, w, 0.35 * cm, fill=1, stroke=0)
+
+        # Mention bas de page
+        canvas.setFillColor(C_MUTED)
+        canvas.setFont("Helvetica", 7)
+        canvas.drawCentredString(
+            w / 2, 0.95 * cm,
+            "Document à diffusion restreinte — usage interne uniquement"
+        )
+
+    # --- Header / Footer pages internes ----------------------------------
+    def _draw_header(self, canvas):
         w, h = A4
         canvas.setFillColor(C_HEADER_BG)
         canvas.rect(0, h - 1.1 * cm, w, 1.1 * cm, fill=1, stroke=0)
-        canvas.setFont("Helvetica-Bold", 8)
         canvas.setFillColor(C_ACCENT)
-        canvas.drawString(1 * cm, h - 0.75 * cm, "PenOps v2  ·  Security Report")
+        canvas.rect(0, h - 1.15 * cm, w, 0.06 * cm, fill=1, stroke=0)
+        canvas.setFont("Helvetica-Bold", 9)
+        canvas.setFillColor(C_ACCENT)
+        canvas.drawString(1 * cm, h - 0.73 * cm, "PenOps v2")
+        canvas.setFillColor(C_MUTED)
+        canvas.drawString(2.55 * cm, h - 0.73 * cm, "·")
         canvas.setFillColor(C_WHITE)
         canvas.setFont("Helvetica", 8)
-        canvas.drawRightString(w - 1 * cm, h - 0.75 * cm, f"Target : {self.target}")
-        canvas.restoreState()
+        canvas.drawString(2.85 * cm, h - 0.73 * cm, "Security Report")
+        canvas.setFont("Helvetica-Bold", 8)
+        canvas.drawRightString(w - 1 * cm, h - 0.73 * cm, f"Target · {self.target}")
+
+    def _draw_footer(self, canvas):
+        w, _ = A4
+        canvas.setStrokeColor(C_BORDER)
+        canvas.setLineWidth(0.4)
+        canvas.line(1.5 * cm, 1.1 * cm, w - 1.5 * cm, 1.1 * cm)
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(C_MUTED)
+        canvas.drawString(1.5 * cm, 0.65 * cm, f"PenOps · {self.date_str}")
+        canvas.drawCentredString(w / 2, 0.65 * cm, "CONFIDENTIAL")
+        canvas.setFillColor(C_HEADER_BG)
+        canvas.setFont("Helvetica-Bold", 8)
+        canvas.drawRightString(w - 1.5 * cm, 0.65 * cm, f"Page {canvas.getPageNumber()}")
 
 
 class PenOpsReportBuilder:
@@ -111,6 +203,7 @@ class PenOpsReportBuilder:
             "vuln"   : None,
         }
         self._styles = self._build_styles()
+        self._section_idx = 0
 
     # ── Setters ────────────────────────────────────────────────────────────
     def add_network_scan(self, res): self.data["network"] = res; return self
@@ -128,11 +221,15 @@ class PenOpsReportBuilder:
         doc = SimpleDocTemplate(
             self.output_path, pagesize=A4,
             leftMargin=1.5*cm, rightMargin=1.5*cm,
-            topMargin=1.8*cm, bottomMargin=1.5*cm,
+            topMargin=1.8*cm, bottomMargin=1.6*cm,
+            title=f"PenOps Report — {self.target}",
+            author=self.operator,
         )
         tpl   = _PageTemplate(self.target, self.date_str)
         story = self._build_cover()
         story.append(PageBreak())
+
+        story += self._build_dashboard()
 
         if self.data["network"]: story += self._build_network_section()
         if self.data["shodan"]:  story += self._build_shodan_section()
@@ -150,24 +247,141 @@ class PenOpsReportBuilder:
     def _build_cover(self) -> List[Any]:
         S = self._styles
         return [
-            Spacer(1, 4 * cm),
-            Paragraph("PENOPS SECURITY",                     S["cover_super"]),
-            Paragraph("RAPPORT CONSOLIDÉ",                   S["cover_title"]),
-            HRFlowable(width="80%", thickness=2, color=C_ACCENT, spaceAfter=0.5*cm),
-            Paragraph(f"Target: {self.target}",              S["cover_target"]),
-            Paragraph(
-                f"Audit généré par {self.operator} le {self.date_str}",
-                S["body_center"]
-            ),
+            Spacer(1, 5.8 * cm),
+            Paragraph("// PENOPS SECURITY",                S["cover_super"]),
+            Spacer(1, 0.2 * cm),
+            Paragraph("RAPPORT<br/>CONSOLIDÉ",             S["cover_title"]),
+            Spacer(1, 0.4 * cm),
+            HRFlowable(width="35%", thickness=2, color=C_ACCENT,
+                       hAlign="CENTER", spaceAfter=0.6*cm),
+            Paragraph(_html_escape(self.target.upper()),   S["cover_target"]),
+            Spacer(1, 1.4 * cm),
+            Paragraph("OPÉRATEUR",                         S["cover_label"]),
+            Paragraph(_html_escape(self.operator),         S["cover_value"]),
+            Spacer(1, 0.4 * cm),
+            Paragraph("DATE D'AUDIT",                      S["cover_label"]),
+            Paragraph(self.date_str,                       S["cover_value"]),
         ]
+
+    # ── Dashboard exécutif ─────────────────────────────────────────────────
+    def _build_dashboard(self) -> List[Any]:
+        S = self._styles
+        cards = self._collect_kpis()
+        if not cards:
+            return []
+
+        items = [self._section_title("SYNTHÈSE EXÉCUTIVE")]
+        items.append(Paragraph(
+            "Vue d'ensemble des résultats agrégés sur l'ensemble des phases d'audit.",
+            S["intro"]
+        ))
+        items.append(Spacer(1, 0.3 * cm))
+
+        # Construit une grille 3 colonnes
+        rows: List[List[Any]] = []
+        line: List[Any] = []
+        for card in cards:
+            line.append(self._build_kpi_card(*card))
+            if len(line) == 3:
+                rows.append(line)
+                line = []
+        if line:
+            while len(line) < 3:
+                line.append("")  # cellules vides pour aligner
+            rows.append(line)
+
+        col_w = (18.6 / 3) * cm
+        grid = Table(rows, colWidths=[col_w] * 3, hAlign="LEFT")
+        grid.setStyle(TableStyle([
+            ("VALIGN",      (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING",(0, 0), (-1, -1), 4),
+            ("TOPPADDING",  (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING",(0, 0), (-1, -1), 4),
+        ]))
+        items.append(grid)
+        items.append(Spacer(1, 0.4 * cm))
+        return items
+
+    def _collect_kpis(self) -> List:
+        """Liste de tuples (label, value, accent)."""
+        S = self._styles
+        out = []
+
+        if self.data["network"] is not None:
+            out.append(("HÔTES DÉTECTÉS", str(len(self.data["network"])), C_INFO))
+
+        if self.data["ports"] is not None:
+            out.append(("PORTS OUVERTS", str(len(self.data["ports"])), C_ACCENT))
+
+        if self.data["vuln"]:
+            total = sum(len(v.get("cves", [])) for v in self.data["vuln"])
+            crit  = sum(
+                1 for v in self.data["vuln"]
+                  for c in v.get("cves", [])
+                  if _safe_float(c.get("cvss")) >= 9.0
+            )
+            out.append(("CVE TROUVÉES", str(total), C_HIGH))
+            out.append(("CVE CRITIQUES", str(crit),
+                        C_CRITICAL if crit else C_LOW))
+
+        if self.data["web"]:
+            tv = self.data["web"].get("total_vulns", 0) or 0
+            out.append(("WEB VULNS", str(tv),
+                        C_CRITICAL if tv else C_LOW))
+
+        if self.data["url"]:
+            fc = self.data["url"].get("found_count", 0) or 0
+            out.append(("URLS DÉCOUVERTES", str(fc), C_INFO))
+
+        if self.data["shodan"]:
+            ports = self.data["shodan"].get("ports") or []
+            out.append(("PORTS SHODAN", str(len(ports)), C_ACCENT_2))
+
+        if self.data["pass"]:
+            pwned = self.data["pass"].get("pwned")
+            out.append(("PWD COMPROMIS",
+                        "OUI" if pwned else "NON",
+                        C_CRITICAL if pwned else C_LOW))
+
+        if self.data["crack"]:
+            ok = self.data["crack"].get("status") == "SUCCESS"
+            out.append(("HASH CRACKING",
+                        "RÉUSSI" if ok else "ÉCHEC",
+                        C_LOW if ok else C_CRITICAL))
+
+        return out
+
+    def _build_kpi_card(self, label: str, value: str, accent) -> Table:
+        """Carte KPI : barre accent en haut + label + valeur."""
+        S = self._styles
+        inner = [
+            [Paragraph(f"<b>{label}</b>", S["kpi_label"])],
+            [Paragraph(value, S["kpi_value"])],
+        ]
+        t = Table(inner, colWidths=[5.8 * cm])
+        t.setStyle(TableStyle([
+            ("BACKGROUND",   (0, 0), (-1, -1), C_CARD_BG),
+            ("LINEABOVE",    (0, 0), (-1, 0), 3, accent),
+            ("BOX",          (0, 0), (-1, -1), 0.4, C_BORDER),
+            ("LEFTPADDING",  (0, 0), (-1, -1), 10),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+            ("TOPPADDING",   (0, 0), (0, 0), 8),
+            ("BOTTOMPADDING",(0, 0), (0, 0), 2),
+            ("TOPPADDING",   (0, 1), (0, 1), 0),
+            ("BOTTOMPADDING",(0, 1), (0, 1), 10),
+        ]))
+        return t
 
     # ── Section : Réseau ARP ───────────────────────────────────────────────
     def _build_network_section(self) -> List[Any]:
-        """
-        network_scanner.scan() retourne :
-          [{"ip": str, "mac": str, "hostname": str, "vendor": str}, ...]
-        """
         items = [self._section_title("SCAN RÉSEAU (ARP Discovery)")]
+        items.append(Paragraph(
+            f"<b>{len(self.data['network'])}</b> hôte(s) détecté(s) sur le réseau local.",
+            self._styles["intro"]
+        ))
+        items.append(Spacer(1, 0.2 * cm))
+
         rows  = [["IP Address", "MAC Address", "Hostname", "Vendor"]]
         for host in self.data["network"]:
             rows.append([
@@ -176,25 +390,18 @@ class PenOpsReportBuilder:
                 _safe_str(host.get("hostname")),
                 _safe_str(host.get("vendor")),
             ])
-        t = Table(rows, colWidths=[4*cm, 5*cm, 5*cm, 4.6*cm])
+        t = Table(rows, colWidths=[4*cm, 5*cm, 5*cm, 4.6*cm], repeatRows=1)
         t.setStyle(self._table_style())
         items.append(t)
         return items
 
     # ── Section : Shodan OSINT ─────────────────────────────────────────────
     def _build_shodan_section(self) -> List[Any]:
-        """
-        shodan_scan.scan_ip() retourne l'objet brut Shodan host dict.
-        Clés utiles : org, os, ports (List[int]), country_name, isp, hostnames.
-        """
-        items = [self._section_title("OSINT - SHODAN")]
+        items = [self._section_title("OSINT — SHODAN")]
         d     = self.data["shodan"]
 
-        # Ports : liste d'entiers → formatée en string lisible
         raw_ports = d.get("ports") or []
         ports_str = ", ".join(str(p) for p in sorted(raw_ports)) if raw_ports else "—"
-
-        # Hostnames (liste ou absent)
         hostnames = d.get("hostnames") or []
         host_str  = ", ".join(hostnames) if hostnames else "—"
 
@@ -206,154 +413,172 @@ class PenOpsReportBuilder:
             ["Hostnames",     host_str],
             ["Ports indexés", ports_str],
         ]
-        t = Table(meta_rows, colWidths=[4*cm, 14.6*cm])
+        t = Table(meta_rows, colWidths=[4.5*cm, 14.1*cm])
         t.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (0, -1), C_HEADER_BG),
-            ("TEXTCOLOR",  (0, 0), (0, -1), C_WHITE),
-            ("FONTNAME",   (0, 0), (0, -1), "Helvetica-Bold"),
-            ("GRID",       (0, 0), (-1, -1), 0.5, C_BORDER),
-            ("FONTSIZE",   (0, 0), (-1, -1), 9),
+            ("BACKGROUND",   (0, 0), (0, -1), C_HEADER_BG),
+            ("TEXTCOLOR",    (0, 0), (0, -1), C_WHITE),
+            ("FONTNAME",     (0, 0), (0, -1), "Helvetica-Bold"),
+            ("BOX",          (0, 0), (-1, -1), 0.4, C_BORDER),
+            ("LINEBELOW",    (0, 0), (-1, -2), 0.3, C_BORDER),
+            ("FONTSIZE",     (0, 0), (-1, -1), 9),
             ("ROWBACKGROUNDS", (1, 0), (-1, -1), [C_WHITE, C_LIGHT_ROW]),
+            ("LEFTPADDING",  (0, 0), (-1, -1), 8),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ("TOPPADDING",   (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING",(0, 0), (-1, -1), 6),
+            ("VALIGN",       (0, 0), (-1, -1), "MIDDLE"),
         ]))
         items.append(t)
         return items
 
     # ── Section : Ports ────────────────────────────────────────────────────
     def _build_port_section(self) -> List[Any]:
-        """
-        port_scanner.scan() retourne :
-          [{"port": int, "service": str, "banner": str, "version": str|None}, ...]
-        Seuls les ports ouverts sont retournés (pas de champ state).
-        """
         items = [self._section_title("PORTS OUVERTS (PortScan)")]
-        rows  = [["Port", "Service", "Version / Banner"]]
+        items.append(Paragraph(
+            f"<b>{len(self.data['ports'])}</b> port(s) ouvert(s) découvert(s).",
+            self._styles["intro"]
+        ))
+        items.append(Spacer(1, 0.2 * cm))
+
+        rows  = [["Port", "Service", "Version / Bannière"]]
         for p in self.data["ports"]:
-            # version peut être None → on affiche la bannière tronquée en fallback
             version = p.get("version")
             banner  = p.get("banner") or ""
-            display = _safe_str(version) if version else _safe_str(banner, maxlen=60)
+            display = _safe_str(version) if version else _safe_str(banner, maxlen=70)
             rows.append([
                 str(p.get("port", "?")),
                 _safe_str(p.get("service")),
                 display,
             ])
-        t = Table(rows, colWidths=[2.5*cm, 4*cm, 12.1*cm])
-        t.setStyle(self._table_style())
+        t = Table(rows, colWidths=[2.2*cm, 4*cm, 12.4*cm], repeatRows=1)
+        ts = self._table_style()
+        ts.add("ALIGN", (0, 1), (0, -1), "CENTER")
+        ts.add("FONTNAME", (0, 1), (0, -1), "Helvetica-Bold")
+        ts.add("TEXTCOLOR", (0, 1), (0, -1), C_HEADER_BG)
+        t.setStyle(ts)
         items.append(t)
         return items
 
     # ── Section : Vulnérabilités CVE ───────────────────────────────────────
     def _build_vuln_section(self) -> List[Any]:
-        """
-        cve_scan.analyze_target() retourne une liste de dicts :
-          [{"port": int, "service": str, "version": str|None,
-            "search_term": str|None, "skip_reason": str|None,
-            "cves": [{"id": str, "cvss": float|"N/A", "summary": str}, ...]
-          }, ...]
-        """
-        items = [self._section_title("ANALYSES DES VULNÉRABILITÉS (CVE)")]
+        items = [self._section_title("ANALYSE DES VULNÉRABILITÉS (CVE)")]
         for item in self.data["vuln"]:
             port    = item.get("port", "?")
-            service = _safe_str(item.get("version") or item.get("service"), default="Unknown")
+            service = _esc(item.get("version") or item.get("service"), default="Unknown")
             cves    = item.get("cves", [])
 
             items.append(Paragraph(
-                f"<b>Port {port}</b> — {service}",
-                self._styles["body"]
+                f"<font color='{C_ACCENT.hexval()}'>▸</font> "
+                f"<b>Port {_html_escape(str(port))}</b> &nbsp;·&nbsp; "
+                f"<font color='{C_SUBTEXT.hexval()}'>{service}</font>",
+                self._styles["subsection"]
             ))
 
             if not cves:
                 if item.get("search_term"):
                     label = "Aucune CVE trouvée"
                 else:
-                    label = f"Non analysé ({_safe_str(item.get('skip_reason'), default='?')})"
-                items.append(Paragraph(f"<i>{label}</i>", self._styles["body"]))
-                items.append(Spacer(1, 0.2 * cm))
+                    label = f"Non analysé ({_esc(item.get('skip_reason'), default='?')})"
+                items.append(Paragraph(f"<i>{label}</i>", self._styles["body_muted"]))
+                items.append(Spacer(1, 0.25 * cm))
                 continue
 
-            rows = [["ID CVE", "CVSS", "Description"]]
-            for cve in cves[:8]:
+            rows = [["ID CVE", "Sévérité", "Description"]]
+            severity_styles: List = []
+            for idx, cve in enumerate(cves[:8], start=1):
                 raw_cvss = cve.get("cvss")
                 score    = _safe_float(raw_cvss)
                 col      = _cvss_color(score)
+                label    = _cvss_label(score)
 
-                # Affichage CVSS : "N/A" si non numérique, score sinon
-                cvss_display = "N/A" if raw_cvss in (None, "N/A", "") else str(score)
-
+                cvss_display = "N/A" if raw_cvss in (None, "N/A", "") else f"{score:.1f}"
+                pill = Paragraph(
+                    f"<para align='center'><b>{cvss_display}</b><br/>"
+                    f"<font size='6'>{label}</font></para>",
+                    self._styles["pill"]
+                )
                 cve_id = Paragraph(
-                    f"<font color='{col}'><b>{_safe_str(cve.get('id'))}</b></font>",
+                    f"<b>{_esc(cve.get('id'))}</b>",
                     self._styles["body"]
                 )
                 desc   = Paragraph(
-                    _safe_str(cve.get("summary"), maxlen=130),
+                    _esc(cve.get("summary"), maxlen=160),
                     self._styles["body"]
                 )
-                rows.append([cve_id, cvss_display, desc])
+                rows.append([cve_id, pill, desc])
+                severity_styles.append((idx, col))
 
-            t = Table(rows, colWidths=[3.5*cm, 1.5*cm, 13.6*cm])
-            t.setStyle(self._table_style())
+            t = Table(rows, colWidths=[3.5*cm, 2*cm, 13.1*cm], repeatRows=1)
+            ts = self._table_style()
+            for row_idx, col in severity_styles:
+                ts.add("BACKGROUND", (1, row_idx), (1, row_idx), col)
+                ts.add("TEXTCOLOR",  (1, row_idx), (1, row_idx), C_WHITE)
+                ts.add("ALIGN",      (1, row_idx), (1, row_idx), "CENTER")
+            t.setStyle(ts)
             items.append(t)
-            items.append(Spacer(1, 0.3 * cm))
+            items.append(Spacer(1, 0.4 * cm))
 
         return items
 
     # ── Section : Web (XSS / SQLi / SSTI) ─────────────────────────────────
     def _build_web_section(self) -> List[Any]:
-        """
-        web_vuln_scanner.scan() retourne :
-          {
-            "target": str,
-            "total_vulns": int,
-            "xss":  {"status": "VULNERABLE"|"CLEAN",  "vulnerabilities_found": int, "details": [...]}
-            "sqli": {"status": "VULNERABLE"|"SECURE",  "vulnerabilities": int}
-            "ssti": {"status": "VULNERABLE"|"CLEAN",   "vulnerabilities": int}
-          }
-        Note : SQLi utilise "SECURE" (pas "CLEAN") quand propre.
-        """
-        items = [self._section_title("WEB VULNERABILITIES (XSS, SQLi, SSTI)")]
+        items = [self._section_title("WEB VULNERABILITIES (XSS · SQLi · SSTI)")]
         d     = self.data["web"]
         total = d.get("total_vulns", 0)
         items.append(Paragraph(
-            f"Cible : <b>{_safe_str(d.get('target'))}</b> | "
-            f"Total failles détectées : <b>{total}</b>",
-            self._styles["body"]
+            f"Cible &nbsp;·&nbsp; <b>{_esc(d.get('target'))}</b> &nbsp; | &nbsp; "
+            f"Total failles &nbsp;·&nbsp; <b>{total}</b>",
+            self._styles["intro"]
         ))
-        items.append(Spacer(1, 0.2 * cm))
+        items.append(Spacer(1, 0.25 * cm))
 
-        # Résumé par catégorie
         summary_rows = [["Type", "Statut", "Failles"]]
         type_cfg = [
             ("xss",  "XSS",   "vulnerabilities_found"),
             ("sqli", "SQLi",  "vulnerabilities"),
             ("ssti", "SSTI",  "vulnerabilities"),
         ]
-        for key, label, count_key in type_cfg:
+        status_styles: List = []
+        for idx, (key, label, count_key) in enumerate(type_cfg, start=1):
             v      = d.get(key) or {}
             status = v.get("status", "CLEAN")
             count  = v.get(count_key, 0) or 0
             col    = C_CRITICAL if status == "VULNERABLE" else C_LOW
             summary_rows.append([
                 label,
-                Paragraph(f"<font color='{col}'><b>{status}</b></font>", self._styles["body"]),
+                Paragraph(
+                    f"<para align='center'><b>{status}</b></para>",
+                    self._styles["pill"]
+                ),
                 str(count),
             ])
-        t = Table(summary_rows, colWidths=[3*cm, 5*cm, 10.6*cm])
-        t.setStyle(self._table_style())
+            status_styles.append((idx, col))
+
+        t = Table(summary_rows, colWidths=[3*cm, 5*cm, 10.6*cm], repeatRows=1)
+        ts = self._table_style()
+        ts.add("FONTNAME", (0, 1), (0, -1), "Helvetica-Bold")
+        ts.add("ALIGN",    (2, 1), (2, -1), "CENTER")
+        for row_idx, col in status_styles:
+            ts.add("BACKGROUND", (1, row_idx), (1, row_idx), col)
+            ts.add("TEXTCOLOR",  (1, row_idx), (1, row_idx), C_WHITE)
+        t.setStyle(ts)
         items.append(t)
 
-        # Détails XSS (payloads / URLs si disponibles)
         xss = d.get("xss") or {}
         details = xss.get("details") or []
         if details:
-            items.append(Spacer(1, 0.3 * cm))
-            items.append(Paragraph("<b>Détails XSS détectés :</b>", self._styles["body"]))
+            items.append(Spacer(1, 0.4 * cm))
+            items.append(Paragraph("Détails XSS détectés", self._styles["subsection"]))
             det_rows = [["URL / Paramètre", "Payload"]]
             for det in details[:20]:
-                url_p   = _safe_str(det.get("url") or det.get("param") or det.get("location"), maxlen=50)
-                payload = _safe_str(det.get("payload") or det.get("vector"), maxlen=80)
-                det_rows.append([url_p, payload])
+                url_p   = _esc(det.get("url") or det.get("param") or det.get("location"), maxlen=60)
+                payload = _esc(det.get("payload") or det.get("vector"), maxlen=90)
+                det_rows.append([
+                    Paragraph(url_p, self._styles["mono"]),
+                    Paragraph(payload, self._styles["mono"]),
+                ])
             if len(det_rows) > 1:
-                t2 = Table(det_rows, colWidths=[7*cm, 11.6*cm])
+                t2 = Table(det_rows, colWidths=[7*cm, 11.6*cm], repeatRows=1)
                 t2.setStyle(self._table_style())
                 items.append(t2)
 
@@ -361,65 +586,76 @@ class PenOpsReportBuilder:
 
     # ── Section : Password Breach ──────────────────────────────────────────
     def _build_pass_section(self) -> List[Any]:
-        """
-        passpwnd.check_password() + main.py stocke :
-          {"password": str, "count": int, "pwned": bool}
-        """
         items = [self._section_title("PASSWORD BREACH CHECK")]
         d      = self.data["pass"]
-        status = "COMPROMIS" if d.get("pwned") else "SAIN"
-        col    = C_CRITICAL if d.get("pwned") else C_LOW
-        items.append(Paragraph(
-            f"Mot de passe testé : <b>{_safe_str(d.get('password'))}</b>",
-            self._styles["body"]
-        ))
-        items.append(Paragraph(
-            f"Statut : <font color='{col}'><b>{status}</b></font> "
-            f"({d.get('count', 0)} fuite(s) HIBP)",
-            self._styles["body"]
-        ))
+        pwned  = bool(d.get("pwned"))
+        status = "COMPROMIS" if pwned else "SAIN"
+        col    = C_CRITICAL if pwned else C_LOW
+
+        rows = [
+            ["Mot de passe testé",
+             Paragraph(_esc(d.get("password")), self._styles["mono"])],
+            ["Statut",
+             Paragraph(
+                 f"<para align='center'><b>{status}</b></para>",
+                 self._styles["pill"]
+             )],
+            ["Fuites HIBP", str(d.get("count", 0) or 0)],
+        ]
+        t = Table(rows, colWidths=[5*cm, 13.6*cm])
+        t.setStyle(TableStyle([
+            ("BACKGROUND",   (0, 0), (0, -1), C_HEADER_BG),
+            ("TEXTCOLOR",    (0, 0), (0, -1), C_WHITE),
+            ("FONTNAME",     (0, 0), (0, -1), "Helvetica-Bold"),
+            ("BOX",          (0, 0), (-1, -1), 0.4, C_BORDER),
+            ("ROWBACKGROUNDS", (1, 0), (-1, -1), [C_WHITE, C_LIGHT_ROW]),
+            ("FONTSIZE",     (0, 0), (-1, -1), 9),
+            ("LEFTPADDING",  (0, 0), (-1, -1), 8),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ("TOPPADDING",   (0, 0), (-1, -1), 7),
+            ("BOTTOMPADDING",(0, 0), (-1, -1), 7),
+            ("VALIGN",       (0, 0), (-1, -1), "MIDDLE"),
+            # Pill statut
+            ("BACKGROUND", (1, 1), (1, 1), col),
+            ("TEXTCOLOR",  (1, 1), (1, 1), C_WHITE),
+        ]))
+        items.append(t)
         return items
 
     # ── Section : URL Enum ─────────────────────────────────────────────────
     def _build_url_section(self) -> List[Any]:
-        """
-        url_enum.scan() → main.py formate :
-          {"target": str, "found_count": int,
-           "results": [{"url": str, "status": int, "label": str}, ...]}
-        """
-        items = [self._section_title("DIRBUSTER — CHEMINS TROUVÉS")]
+        items = [self._section_title("DIRBUSTER — CHEMINS DÉCOUVERTS")]
         data  = self.data["url"]
         items.append(Paragraph(
-            f"Cible : <b>{_safe_str(data.get('target'))}</b> | "
-            f"Chemins découverts : <b>{data.get('found_count', 0)}</b>",
-            self._styles["body"]
+            f"Cible &nbsp;·&nbsp; <b>{_esc(data.get('target'))}</b> &nbsp; | &nbsp; "
+            f"Chemins découverts &nbsp;·&nbsp; <b>{data.get('found_count', 0)}</b>",
+            self._styles["intro"]
         ))
+        items.append(Spacer(1, 0.25 * cm))
+
         rows = [["Chemin / URL", "Code HTTP", "Label"]]
         for r in data.get("results", []):
             rows.append([
-                _safe_str(r.get("url"), maxlen=70),
+                Paragraph(_esc(r.get("url"), maxlen=80), self._styles["mono"]),
                 str(r.get("status", "?")),
                 _safe_str(r.get("label")),
             ])
         if len(rows) > 1:
-            t = Table(rows, colWidths=[11*cm, 2.5*cm, 5.1*cm])
-            t.setStyle(self._table_style())
+            t = Table(rows, colWidths=[11*cm, 2.5*cm, 5.1*cm], repeatRows=1)
+            ts = self._table_style()
+            ts.add("ALIGN", (1, 1), (1, -1), "CENTER")
+            ts.add("FONTNAME", (1, 1), (1, -1), "Helvetica-Bold")
+            t.setStyle(ts)
             items.append(t)
         return items
 
     # ── Section : Hash Crack ───────────────────────────────────────────────
     def _build_crack_section(self) -> List[Any]:
-        """
-        main.py stocke :
-          {"hash": str, "plain": str|"N/A", "status": "SUCCESS"|"FAILED"}
-
-        FIX v1.4 : hash ou plain peuvent être None → _safe_str() protège le [:30].
-        """
         items = [self._section_title("HASH CRACKING")]
         d = self.data["crack"]
 
         raw_hash = _safe_str(d.get("hash"))
-        hash_display = (raw_hash[:30] + "…") if len(raw_hash) > 30 else raw_hash
+        hash_display = (raw_hash[:38] + "…") if len(raw_hash) > 38 else raw_hash
 
         status    = _safe_str(d.get("status"))
         plain     = _safe_str(d.get("plain"), default="Non trouvé")
@@ -427,36 +663,64 @@ class PenOpsReportBuilder:
 
         rows = [["Hash (tronqué)", "Plaintext", "Résultat"]]
         rows.append([
-            hash_display,
-            plain,
-            Paragraph(f"<font color='{col_status}'><b>{status}</b></font>", self._styles["body"]),
+            Paragraph(_html_escape(hash_display), self._styles["mono"]),
+            Paragraph(_html_escape(plain), self._styles["mono_strong"]),
+            Paragraph(
+                f"<para align='center'><b>{status}</b></para>",
+                self._styles["pill"]
+            ),
         ])
-        t = Table(rows, colWidths=[8*cm, 5*cm, 5.6*cm])
-        t.setStyle(self._table_style())
+        t = Table(rows, colWidths=[8*cm, 5*cm, 5.6*cm], repeatRows=1)
+        ts = self._table_style()
+        ts.add("BACKGROUND", (2, 1), (2, 1), col_status)
+        ts.add("TEXTCOLOR",  (2, 1), (2, 1), C_WHITE)
+        t.setStyle(ts)
         items.append(t)
         return items
 
     # ── Helpers visuels ─────────────────────────────────────────────────────
     def _section_title(self, text: str) -> KeepTogether:
-        t = Table(
-            [[Paragraph(text, self._styles["section"])]],
-            colWidths=[18.6 * cm]
+        self._section_idx += 1
+        num = f"{self._section_idx:02d}"
+        S   = self._styles
+        # Cellule numéro + cellule titre
+        inner = Table(
+            [[
+                Paragraph(num, S["section_num"]),
+                Paragraph(text, S["section"]),
+            ]],
+            colWidths=[1.6 * cm, 17 * cm],
         )
-        t.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, -1), C_HEADER_BG),
-            ("LINEBELOW",  (0, 0), (-1, -1), 2, C_ACCENT),
+        inner.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (0, 0), C_ACCENT),
+            ("BACKGROUND", (1, 0), (1, 0), C_HEADER_BG),
+            ("VALIGN",     (0, 0), (-1, -1), "MIDDLE"),
+            ("ALIGN",      (0, 0), (0, 0), "CENTER"),
+            ("LEFTPADDING",(0, 0), (-1, -1), 10),
+            ("RIGHTPADDING",(0, 0), (-1, -1), 10),
+            ("TOPPADDING", (0, 0), (-1, -1), 8),
+            ("BOTTOMPADDING",(0, 0), (-1, -1), 8),
+            ("LINEBELOW",  (0, 0), (-1, 0), 2, C_ACCENT),
         ]))
-        return KeepTogether([Spacer(1, 0.5 * cm), t, Spacer(1, 0.2 * cm)])
+        return KeepTogether([Spacer(1, 0.55 * cm), inner, Spacer(1, 0.3 * cm)])
 
     def _table_style(self) -> TableStyle:
         return TableStyle([
             ("BACKGROUND",    (0, 0), (-1, 0),  C_HEADER_BG),
             ("TEXTCOLOR",     (0, 0), (-1, 0),  C_WHITE),
-            ("GRID",          (0, 0), (-1, -1), 0.5, C_BORDER),
+            ("FONTNAME",      (0, 0), (-1, 0),  "Helvetica-Bold"),
+            ("FONTSIZE",      (0, 0), (-1, 0),  9),
+            ("FONTSIZE",      (0, 1), (-1, -1), 8.5),
             ("ROWBACKGROUNDS",(0, 1), (-1, -1), [C_WHITE, C_LIGHT_ROW]),
-            ("FONTSIZE",      (0, 0), (-1, -1), 8),
+            ("BOX",           (0, 0), (-1, -1), 0.5, C_BORDER),
+            ("LINEBELOW",     (0, 0), (-1, 0),  1, C_ACCENT),
+            ("INNERGRID",     (0, 1), (-1, -1), 0.25, C_BORDER),
             ("ALIGN",         (0, 0), (-1, -1), "LEFT"),
             ("VALIGN",        (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING",   (0, 0), (-1, -1), 7),
+            ("RIGHTPADDING",  (0, 0), (-1, -1), 7),
+            ("TOPPADDING",    (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
         ])
 
     def _build_styles(self) -> Dict[str, ParagraphStyle]:
@@ -464,12 +728,45 @@ class PenOpsReportBuilder:
         def ps(name, **kw):
             return ParagraphStyle(name, parent=base["Normal"], **kw)
         return {
-            "cover_super"  : ps("cover_super",   fontSize=14, textColor=C_ACCENT,
+            "cover_super"  : ps("cover_super",  fontSize=11, textColor=C_ACCENT,
+                                alignment=TA_CENTER, fontName="Helvetica-Bold",
+                                tracking=2),
+            "cover_title"  : ps("cover_title",  fontSize=42, textColor=C_WHITE,
+                                alignment=TA_CENTER, fontName="Helvetica-Bold",
+                                leading=46),
+            "cover_target" : ps("cover_target", fontSize=14, alignment=TA_CENTER,
+                                textColor=C_ACCENT, fontName="Helvetica-Bold",
+                                spaceBefore=4),
+            "cover_label"  : ps("cover_label",  fontSize=8, alignment=TA_CENTER,
+                                textColor=C_MUTED, fontName="Helvetica-Bold"),
+            "cover_value"  : ps("cover_value",  fontSize=11, alignment=TA_CENTER,
+                                textColor=C_WHITE, fontName="Helvetica"),
+            "section"      : ps("section",      fontSize=12, textColor=C_WHITE,
+                                fontName="Helvetica-Bold", leading=14),
+            "section_num"  : ps("section_num",  fontSize=14, textColor=C_HEADER_BG,
                                 alignment=TA_CENTER, fontName="Helvetica-Bold"),
-            "cover_title"  : ps("cover_title",   fontSize=32, textColor=colors.black,
-                                alignment=TA_CENTER, fontName="Helvetica-Bold"),
-            "cover_target" : ps("cover_target",  fontSize=18, alignment=TA_CENTER, spaceBefore=20),
-            "body"         : ps("body",          fontSize=10, leading=14),
-            "body_center"  : ps("body_center",   fontSize=10, alignment=TA_CENTER, textColor=C_SUBTEXT),
-            "section"      : ps("section",       fontSize=12, textColor=C_WHITE, fontName="Helvetica-Bold"),
+            "subsection"   : ps("subsection",   fontSize=10, textColor=C_TEXT,
+                                fontName="Helvetica-Bold", leading=14,
+                                spaceBefore=6, spaceAfter=4),
+            "intro"        : ps("intro",        fontSize=9.5, leading=13,
+                                textColor=C_SUBTEXT),
+            "body"         : ps("body",         fontSize=9, leading=12,
+                                textColor=C_TEXT),
+            "body_muted"   : ps("body_muted",   fontSize=9, leading=12,
+                                textColor=C_MUTED),
+            "body_center"  : ps("body_center",  fontSize=10, alignment=TA_CENTER,
+                                textColor=C_SUBTEXT),
+            "mono"         : ps("mono",         fontSize=8, leading=11,
+                                fontName="Courier", textColor=C_TEXT),
+            "mono_strong"  : ps("mono_strong",  fontSize=9, leading=11,
+                                fontName="Courier-Bold", textColor=C_TEXT),
+            "pill"         : ps("pill",         fontSize=9, leading=10,
+                                fontName="Helvetica-Bold", textColor=C_WHITE,
+                                alignment=TA_CENTER),
+            "kpi_label"    : ps("kpi_label",    fontSize=7.5, textColor=C_MUTED,
+                                fontName="Helvetica-Bold", leading=10,
+                                alignment=TA_LEFT),
+            "kpi_value"    : ps("kpi_value",    fontSize=22, textColor=C_HEADER_BG,
+                                fontName="Helvetica-Bold", leading=24,
+                                alignment=TA_LEFT),
         }
