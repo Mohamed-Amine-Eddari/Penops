@@ -105,24 +105,32 @@ class ShellSession:
     def upload(self, local_path: str, remote_path: str) -> bool:
         if not (self._mode == "ssh" and self._ssh):
             return False
+        sftp = None
         try:
             sftp = self._ssh.open_sftp()
             sftp.put(local_path, remote_path)
-            sftp.close()
             return True
         except Exception:
             return False
+        finally:
+            if sftp is not None:
+                try: sftp.close()
+                except Exception: pass
 
     def download(self, remote_path: str, local_path: str) -> bool:
         if not (self._mode == "ssh" and self._ssh):
             return False
+        sftp = None
         try:
             sftp = self._ssh.open_sftp()
             sftp.get(remote_path, local_path)
-            sftp.close()
             return True
         except Exception:
             return False
+        finally:
+            if sftp is not None:
+                try: sftp.close()
+                except Exception: pass
 
     def __repr__(self):
         if self.connected:

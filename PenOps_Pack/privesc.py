@@ -108,13 +108,19 @@ class PrivescEngine:
         matches  = re.findall(r"NOPASSWD:\s*(\S+)", sudo_out)
         for binary in matches:
             bin_name = binary.split("/")[-1]
-            cmd = _GTFOBINS.get(bin_name, f"sudo {binary} — consulter GTFOBins")
+            payload  = _GTFOBINS.get(bin_name)
+            if payload:
+                command = f"sudo {payload}"
+                detail  = f"sudo -l révèle NOPASSWD sur {binary}"
+            else:
+                command = f"sudo {binary}  # pas de payload GTFOBins connu — voir gtfobins.github.io/#{bin_name}"
+                detail  = f"sudo -l révèle NOPASSWD sur {binary} (binaire non répertorié dans GTFOBins local)"
             vectors.append({
                 "type":     "SUDO_NOPASSWD",
                 "severity": "CRITICAL",
                 "target":   binary,
-                "command":  f"sudo {cmd}",
-                "detail":   f"sudo -l révèle NOPASSWD sur {binary}",
+                "command":  command,
+                "detail":   detail,
             })
         # sudo ALL
         if "ALL" in sudo_out and "NOPASSWD" in sudo_out and "(ALL)" in sudo_out:
