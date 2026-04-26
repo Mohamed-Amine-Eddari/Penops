@@ -38,6 +38,13 @@ if current_dir not in sys.path:
 print("[*] Initialisation du framework PenOps v2...")
 
 from tool_style       import ToolStyle
+try:
+    from colorama import Fore, Style
+except ImportError:
+    class _Stub:
+        def __getattr__(self, _): return ""
+    Fore = Style = _Stub()
+
 from network_scanner  import NetworkScanner
 from port_scanner     import PortScanner
 from shodan_scan      import ShodanScanner
@@ -96,7 +103,34 @@ class PenopsShell:
     @staticmethod
     def pause():
         print()
-        input("Appuyez sur ENTRÉE pour revenir au menu...")
+        input(
+            f"  {Fore.CYAN}↵{Style.RESET_ALL}"
+            "  Appuyez sur ENTRÉE pour revenir au menu... "
+        )
+
+    @staticmethod
+    def _phase(text: str) -> None:
+        rest = max(2, 52 - len(text) - 4)
+        print(
+            f"\n {Fore.CYAN}{Style.BRIGHT}◈  {text}  "
+            f"{Style.DIM}{'─' * rest}{Style.RESET_ALL}"
+        )
+
+    @staticmethod
+    def _opt(num: str, name: str, desc: str) -> None:
+        pad = " " * (3 - len(str(num)))
+        print(
+            f"  {Fore.CYAN}{Style.BRIGHT}[{num}]{Style.RESET_ALL}{pad}"
+            f" {Fore.WHITE}{Style.BRIGHT}{name:<18}{Style.RESET_ALL}"
+            f" {Style.DIM}{desc}{Style.RESET_ALL}"
+        )
+
+    @staticmethod
+    def _menu_header(title: str) -> None:
+        bar = f"{Fore.CYAN}{'─' * 54}{Style.RESET_ALL}"
+        print(f"\n{bar}")
+        print(f"  {Fore.CYAN}{Style.BRIGHT}{title}{Style.RESET_ALL}")
+        print(f"{bar}\n")
 
     def _ensure_session(self) -> bool:
         """Vérifie qu'une session SSH est active, sinon avertit l'utilisateur."""
@@ -112,7 +146,7 @@ class PenopsShell:
     # ─────────────────────────────────────────────
 
     def menu_network_scan(self):
-        print("\n--- [1] SCAN RÉSEAU (ARP Discovery) ---")
+        self._menu_header("[ 01 ]  SCAN RÉSEAU  ·  ARP Discovery")
         target = input("Plage IP (ex: 192.168.1.0/24) > ").strip()
         if not target:
             self.pause()
@@ -140,7 +174,7 @@ class PenopsShell:
         self.pause()
 
     def menu_port_scan(self):
-        print("\n--- [2] SCAN DE PORTS ---")
+        self._menu_header("[ 02 ]  SCAN DE PORTS")
         target = input("IP/Domaine cible > ").strip()
         if not target:
             self.pause()
@@ -167,7 +201,7 @@ class PenopsShell:
         self.pause()
 
     def menu_shodan(self):
-        print("\n--- [3] OSINT SHODAN ---")
+        self._menu_header("[ 03 ]  OSINT SHODAN")
         scanner = ShodanScanner()
         if scanner.authenticate():
             target = input("IP cible > ").strip()
@@ -193,7 +227,7 @@ class PenopsShell:
         self.pause()
 
     def menu_pass_check(self):
-        print("\n--- [4] CHECKER DE MOT DE PASSE ---")
+        self._menu_header("[ 04 ]  BREACH CHECK  ·  HIBP k-anonymity")
         pwd = input("Mot de passe à tester : ").strip()
         if not pwd:
             self.pause()
@@ -219,7 +253,7 @@ class PenopsShell:
         self.pause()
 
     def menu_url_enum(self):
-        print("\n--- [5] ÉNUMÉRATION WEB (DirBuster) ---")
+        self._menu_header("[ 05 ]  URL ENUM  ·  DirBuster")
         url = input("URL cible > ").strip()
         if not url:
             self.pause()
@@ -256,9 +290,9 @@ class PenopsShell:
         self.pause()
 
     def menu_cve_search(self):
-        print("\n--- [6] RECHERCHE CVE (NVD v2) ---")
-        print("1. Recherche par ID (ex: CVE-2021-44228)")
-        print("2. Recherche par produit (ex: Apache 2.4)")
+        self._menu_header("[ 06 ]  RECHERCHE CVE  ·  NVD v2")
+        self._opt("1", "Par ID",      "ex: CVE-2021-44228")
+        self._opt("2", "Par produit", "ex: Apache 2.4")
         choice   = input("Choix > ").strip()
         searcher = CVESearcher()
 
@@ -292,7 +326,7 @@ class PenopsShell:
         self.pause()
 
     def menu_vuln_scan(self):
-        print("\n--- [7] SCAN DE VULNÉRABILITÉS COMPLET ---")
+        self._menu_header("[ 07 ]  SCAN CVE AUTO  ·  Ports → Versions → CVEs")
         target = input("IP/Domaine cible > ").strip()
         if not target:
             self.pause()
@@ -318,7 +352,7 @@ class PenopsShell:
         self.pause()
 
     def menu_hash_crack(self):
-        print("\n--- [8] HASH CRACKER (Dictionnaire) ---")
+        self._menu_header("[ 08 ]  HASH CRACKER  ·  Dictionnaire")
         target_hash = input("Hash à casser > ").strip()
         if not target_hash:
             self.style.notify_error("Hash manquant.")
@@ -359,7 +393,7 @@ class PenopsShell:
         self.pause()
 
     def menu_web_scan(self):
-        print("\n--- [9] SCANNER WEB COMPLET (XSS, SQLi, SSTI) ---")
+        self._menu_header("[ 09 ]  SCANNER WEB  ·  XSS · SQLi · SSTI")
         url = input("URL cible > ").strip()
         if not url:
             self.pause()
@@ -399,7 +433,7 @@ class PenopsShell:
     # ─────────────────────────────────────────────
 
     def menu_generate_report(self):
-        print("\n--- [10] GÉNÉRATION DU RAPPORT FINAL ---")
+        self._menu_header("[ 10 ]  RAPPORT PDF  ·  Rapport consolidé")
         if not self.history["target"] and not any(
             v for k, v in self.history.items() if k != "target" and v
         ):
@@ -441,10 +475,10 @@ class PenopsShell:
 
     def menu_usage_history(self):
         """Affiche l'historique des utilisations et les statistiques."""
-        print("\n--- [11] HISTORIQUE & STATISTIQUES D'UTILISATION ---")
-        print("  [1] Historique complet (50 dernières entrées)")
-        print("  [2] Statistiques par outil / cible")
-        print("  [3] Les deux")
+        self._menu_header("[ 11 ]  HISTORIQUE  ·  Stats & Logs")
+        self._opt("1", "Historique",    "50 dernières entrées")
+        self._opt("2", "Statistiques",  "par outil / cible")
+        self._opt("3", "Les deux",      "")
         choice = input("Choix > ").strip()
 
         if choice in ("1", "3"):
@@ -460,7 +494,7 @@ class PenopsShell:
 
     def menu_ssh_setup(self):
         """Configure la session SSH vers la cible post-exploitation."""
-        print("\n--- [12] SESSION SSH ---")
+        self._menu_header("[ 12 ]  SESSION SSH")
         host = input("Hôte cible (IP/domaine) > ").strip()
         if not host:
             self.pause()
@@ -470,8 +504,8 @@ class PenopsShell:
         port_str = input("Port SSH [22] > ").strip()
         port = int(port_str) if port_str.isdigit() else 22
 
-        print("\n  [1] Mot de passe")
-        print("  [2] Clé SSH privée")
+        self._opt("1", "Mot de passe",   "authentification par mdp")
+        self._opt("2", "Clé SSH privée", "authentification par clé")
         auth = input("Authentification > ").strip()
 
         session = ShellSession()
@@ -500,7 +534,7 @@ class PenopsShell:
 
     def menu_exploit(self):
         """Analyse les CVEs disponibles et propose des exploits (MSF, searchsploit, payloads)."""
-        print("\n--- [13] EXPLOITATION (CVE → Exploits) ---")
+        self._menu_header("[ 13 ]  EXPLOIT ENGINE  ·  CVE → MSF · payloads")
         if not self._ensure_session():
             self.pause()
             return
@@ -537,7 +571,7 @@ class PenopsShell:
 
     def menu_local_enum(self):
         """Énumération post-exploitation locale (LinPEAS/WinPEAS, SUID, sudo, kernel...)."""
-        print("\n--- [14] ÉNUMÉRATION POST-EXPLOIT ---")
+        self._menu_header("[ 14 ]  ENUM LOCALE  ·  LinPEAS / WinPEAS · SUID")
         if not self._ensure_session():
             self.pause()
             return
@@ -571,7 +605,7 @@ class PenopsShell:
 
     def menu_privesc(self):
         """Analyse les vecteurs d'élévation de privilèges depuis les résultats d'enum."""
-        print("\n--- [15] PRIVILEGE ESCALATION ---")
+        self._menu_header("[ 15 ]  PRIVILEGE ESCALATION")
         if not self._ensure_session():
             self.pause()
             return
@@ -605,7 +639,7 @@ class PenopsShell:
 
     def menu_collect(self):
         """Collecte credentials, clés SSH, configs DB et secrets depuis la cible."""
-        print("\n--- [16] COLLECTE LOOT ---")
+        self._menu_header("[ 16 ]  COLLECTE LOOT  ·  shadow · clés SSH · .env")
         if not self._ensure_session():
             self.pause()
             return
@@ -633,24 +667,24 @@ class PenopsShell:
 
     def menu_persistence(self):
         """Installe ou supprime des mécanismes de persistance sur la cible."""
-        print("\n--- [17] PERSISTANCE ---")
+        self._menu_header("[ 17 ]  PERSISTANCE  ·  cron · systemd · registry")
         if not self._ensure_session():
             self.pause()
             return
 
-        print("\n  ── Linux ──────────────────────────")
-        print("  [1] Cron job")
-        print("  [2] Injection ~/.bashrc")
-        print("  [3] Clé SSH (authorized_keys)")
-        print("  [4] Service systemd")
-        print("  [5] Script /etc/profile.d/")
-        print("  ── Windows ────────────────────────")
-        print("  [6] Clé registre Run")
-        print("  [7] Tâche planifiée (schtasks)")
-        print("  [8] Dossier Startup")
-        print("  ── Gestion ────────────────────────")
-        print("  [9] Afficher mécanismes actifs")
-        print("  [0] Nettoyage complet (cleanup_all)")
+        print(f"  {Fore.CYAN}{Style.DIM}── Linux ──────────────────────────{Style.RESET_ALL}")
+        self._opt("1", "Cron job",          "crontab -l / -e")
+        self._opt("2", "Bashrc inject",     "~/.bashrc")
+        self._opt("3", "SSH key",           "authorized_keys")
+        self._opt("4", "Systemd service",   "ExecStart persistant")
+        self._opt("5", "profile.d script",  "/etc/profile.d/")
+        print(f"  {Fore.CYAN}{Style.DIM}── Windows ────────────────────────{Style.RESET_ALL}")
+        self._opt("6", "Registry Run",      "HKCU/HKLM Run key")
+        self._opt("7", "Schtask",           "tâche planifiée")
+        self._opt("8", "Startup folder",    "dossier Startup")
+        print(f"  {Fore.CYAN}{Style.DIM}── Gestion ────────────────────────{Style.RESET_ALL}")
+        self._opt("9", "Voir mécanismes",   "afficher log actif")
+        self._opt("0", "Cleanup all",       "suppression complète")
         choice = input("\nChoix > ").strip()
 
         manager = PersistenceManager(self.history["session"])
@@ -724,7 +758,7 @@ class PenopsShell:
 
     def menu_cover_tracks(self):
         """Efface les traces post-exploitation sur la cible (logs, historique, timestamps)."""
-        print("\n--- [18] COVER TRACKS ---")
+        self._menu_header("[ 18 ]  COVER TRACKS  ·  logs · historique · shred")
         if not self._ensure_session():
             self.pause()
             return
@@ -776,42 +810,56 @@ class PenopsShell:
             self.clear_screen()
             self.style.print_banner()
 
-            # Affichage de la session SSH active si disponible
+            # Badge session SSH active
             if self.history["session"] and self.history["session"].connected:
                 sess = self.history["session"]
-                print(f"  [SESSION] {sess.username}@{sess.target}  (SSH actif)")
+                print(
+                    f"  {Fore.GREEN}{Style.BRIGHT}◉ SESSION ACTIVE{Style.RESET_ALL}"
+                    f"  {Fore.WHITE}{Style.BRIGHT}{sess.username}@{sess.target}{Style.RESET_ALL}"
+                    f"  {Style.DIM}SSH{Style.RESET_ALL}"
+                )
                 print()
 
-            print("  ── Phase 1 · Reconnaissance ──────────────────────")
-            print("  [1]  Scan Réseau       (ARP Discovery)")
-            print("  [3]  OSINT Shodan      (ports, CVEs, org)")
-            print("  [4]  Breach Check      (HIBP k-anonymity)")
-            print("  ── Phase 2 · Scan & Énumération ──────────────────")
-            print("  [2]  Scan de Ports     (TCP Connect + Banner Grab)")
-            print("  [5]  URL Enum          (DirBuster 2 000+ chemins)")
-            print("  [6]  Recherche CVE     (NVD v2 par ID ou produit)")
-            print("  [7]  Scan CVE Auto     (Ports → Versions → CVEs)")
-            print("  [9]  Scanner Web       (XSS · SQLi · SSTI)")
-            print("  ── Phase 3 · Gain d'accès ────────────────────────")
-            print("  [8]  Hash Cracker      (MD5/SHA/NTLM/bcrypt)")
-            print("  [13] Exploit Engine    (CVE → MSF · payloads)")
-            print("  ── Phase 4 · Post-Exploitation ───────────────────")
-            print("  [12] Session SSH       (connexion vers la cible)")
-            print("  [14] Enum Locale       (LinPEAS/WinPEAS · SUID)")
-            print("  [15] Privesc           (vecteurs + commandes exactes)")
-            print("  [16] Collecte Loot     (shadow · clés SSH · .env)")
-            print("  ── Phase 5 · Maintien d'accès ────────────────────")
-            print("  [17] Persistance       (cron · systemd · registry)")
-            print("  ── Phase 6 · Effacement des traces ───────────────")
-            print("  [18] Cover Tracks      (logs · historique · shred)")
-            print("  ── Utilitaires ───────────────────────────────────")
-            print("  [10] Rapport PDF       (rapport final consolidé)")
-            print("  [11] Historique        (stats & logs d'utilisation)")
-            print("  [0]  Quitter")
-            print("-" * 52)
+            self._phase("PHASE 1 · RECONNAISSANCE")
+            self._opt("1",  "Scan Réseau",    "ARP Discovery")
+            self._opt("3",  "OSINT Shodan",   "ports, CVEs, org")
+            self._opt("4",  "Breach Check",   "HIBP k-anonymity")
+
+            self._phase("PHASE 2 · SCAN & ÉNUMÉRATION")
+            self._opt("2",  "Scan de Ports",  "TCP Connect + Banner Grab")
+            self._opt("5",  "URL Enum",       "DirBuster 2 000+ chemins")
+            self._opt("6",  "Recherche CVE",  "NVD v2 par ID ou produit")
+            self._opt("7",  "Scan CVE Auto",  "Ports → Versions → CVEs")
+            self._opt("9",  "Scanner Web",    "XSS · SQLi · SSTI")
+
+            self._phase("PHASE 3 · GAIN D'ACCÈS")
+            self._opt("8",  "Hash Cracker",   "MD5 / SHA / NTLM / bcrypt")
+            self._opt("13", "Exploit Engine", "CVE → MSF · payloads")
+
+            self._phase("PHASE 4 · POST-EXPLOITATION")
+            self._opt("12", "Session SSH",    "connexion vers la cible")
+            self._opt("14", "Enum Locale",    "LinPEAS/WinPEAS · SUID")
+            self._opt("15", "Privesc",        "vecteurs + commandes exactes")
+            self._opt("16", "Collecte Loot",  "shadow · clés SSH · .env")
+
+            self._phase("PHASE 5 · MAINTIEN D'ACCÈS")
+            self._opt("17", "Persistance",    "cron · systemd · registry")
+
+            self._phase("PHASE 6 · EFFACEMENT DES TRACES")
+            self._opt("18", "Cover Tracks",   "logs · historique · shred")
+
+            self._phase("UTILITAIRES")
+            self._opt("10", "Rapport PDF",    "rapport final consolidé")
+            self._opt("11", "Historique",     "stats & logs d'utilisation")
+            self._opt("0",  "Quitter",        "")
+
+            print(f"\n{Fore.CYAN}{'─' * 54}{Style.RESET_ALL}")
 
             try:
-                choice = input(" PenOps > ").strip()
+                choice = input(
+                    f" {Fore.CYAN}{Style.BRIGHT}▶{Style.RESET_ALL}"
+                    f"  PenOps {Fore.CYAN}>{Style.RESET_ALL} "
+                ).strip()
 
                 dispatch = {
                     "1" : self.menu_network_scan,
