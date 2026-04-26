@@ -550,11 +550,11 @@ class PenopsShell:
             results    = enumerator.enumerate(run_linpeas=run_peas)
             self.history["local_enum"] = results
 
-            findings = results.get("priority_findings", [])
+            findings = results.get("findings", [])
             print(f"\n[+] {len(findings)} finding(s) prioritaire(s) détecté(s).")
             for f in findings[:15]:
                 sev = f.get("severity", "?")
-                msg = f.get("finding", "")[:80]
+                msg = f.get("detail", "")[:80]
                 print(f"  [{sev}] {msg}")
 
             ctx.finish(status="success", summary=f"{len(findings)} finding(s) prioritaire(s)")

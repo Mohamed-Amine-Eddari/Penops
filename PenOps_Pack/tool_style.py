@@ -53,6 +53,15 @@ class ToolStyle:
         if COLORAMA_AVAILABLE:
             init(autoreset=True)  # autoreset évite la fuite de couleur vers le shell
 
+        # Windows cp1252 ne peut pas encoder les caractères Unicode (█, ░, →, ✓…)
+        # utilisés dans les barres de progression et tableaux — on force UTF-8.
+        if sys.platform == "win32":
+            try:
+                sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+                sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+            except AttributeError:
+                pass
+
         # Configuration du logger Python standard (sortie fichier uniquement)
         self.logger = logging.getLogger("penops")
         self.logger.setLevel(logging.DEBUG if debug else logging.INFO)
