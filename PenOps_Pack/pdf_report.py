@@ -201,6 +201,10 @@ class PenOpsReportBuilder:
             "web"    : None,
             "crack"  : None,
             "vuln"   : None,
+            # Post-exploitation
+            "exploit": None,
+            "privesc": None,
+            "collect": None,
         }
         self._styles = self._build_styles()
         self._section_idx = 0
@@ -214,6 +218,9 @@ class PenOpsReportBuilder:
     def add_web_scan(self, res):     self.data["web"]     = res; return self
     def add_crack_res(self, res):    self.data["crack"]   = res; return self
     def add_vuln_scan(self, res):    self.data["vuln"]    = res; return self
+    def add_postex_exploit(self, res): self.data["exploit"] = res; return self
+    def add_postex_privesc(self, res): self.data["privesc"] = res; return self
+    def add_postex_collect(self, res): self.data["collect"] = res; return self
 
     # ── Build principal ────────────────────────────────────────────────────
     def build(self) -> str:
@@ -239,6 +246,9 @@ class PenOpsReportBuilder:
         if self.data["url"]:     story += self._build_url_section()
         if self.data["pass"]:    story += self._build_pass_section()
         if self.data["crack"]:   story += self._build_crack_section()
+        if self.data["exploit"]: story += self._build_postex_exploit_section()
+        if self.data["privesc"]: story += self._build_postex_privesc_section()
+        if self.data["collect"]: story += self._build_postex_collect_section()
 
         doc.build(story, onFirstPage=tpl.on_page, onLaterPages=tpl.on_page)
         return self.output_path
@@ -676,6 +686,143 @@ class PenOpsReportBuilder:
         ts.add("TEXTCOLOR",  (2, 1), (2, 1), C_WHITE)
         t.setStyle(ts)
         items.append(t)
+        return items
+
+    # ── Section : Exploit Engine ──────────────────────────────────────────────
+    def _build_postex_exploit_section(self) -> List[Any]:
+        items = [self._section_title("POST-EXPLOITATION — EXPLOIT ENGINE")]
+        data  = self.data["exploit"] or []
+        items.append(Paragraph(
+            f"CVEs analysées &nbsp;·&nbsp; <b>{len(data)}</b>",
+            self._styles["intro"]
+        ))
+        items.append(Spacer(1, 0.25 * cm))
+
+        rows = [["CVE ID", "CVSS", "Port", "MSF Module", "Notes"]]
+        for e in data[:30]:
+            msf_mod = e.get("msf", {}).get("module", "—") if e.get("msf") else "—"
+            cvss    = str(e.get("cvss", "?"))
+            try:
+                cvss_f = float(cvss)
+            except ValueError:
+                cvss_f = 0.0
+            rows.append([
+                Paragraph(_html_escape(str(e.get("cve_id", "?"))), self._styles["mono"]),
+                cvss,
+                str(e.get("port", "?")),
+                Paragraph(_html_escape(msf_mod[:40]), self._styles["mono"]),
+                Paragraph(_html_escape(str(e.get("notes", ""))[:60]), self._styles["body"]),
+            ])
+
+        if len(rows) > 1:
+            t  = Table(rows, colWidths=[3.8*cm, 1.5*cm, 1.5*cm, 5.5*cm, 6.3*cm], repeatRows=1)
+            ts = self._table_style()
+            for i, e in enumerate(data[:30], start=1):
+                try:
+                    cvss_f = float(str(e.get("cvss", 0)))
+                except ValueError:
+                    cvss_f = 0.0
+                col = (C_CRITICAL if cvss_f >= 9 else C_HIGH if cvss_f >= 7
+                       else C_MEDIUM if cvss_f >= 4 else C_LOW)
+                ts.add("BACKGROUND", (1, i), (1, i), col)
+                ts.add("TEXTCOLOR",  (1, i), (1, i), C_WHITE)
+                ts.add("FONTNAME",   (1, i), (1, i), "Helvetica-Bold")
+            t.setStyle(ts)
+            items.append(t)
+        return items
+
+    # ── Section : Privesc ─────────────────────────────────────────────────────
+    def _build_postex_privesc_section(self) -> List[Any]:
+        items = [self._section_title("POST-EXPLOITATION — PRIVILEGE ESCALATION")]
+        data  = self.data["privesc"] or []
+        items.append(Paragraph(
+            f"Vecteurs identifiés &nbsp;·&nbsp; <b>{len(data)}</b>",
+            self._styles["intro"]
+        ))
+        items.append(Spacer(1, 0.25 * cm))
+
+        _sev_col = {"CRITICAL": C_CRITICAL, "HIGH": C_HIGH, "MEDIUM": C_MEDIUM, "LOW": C_LOW}
+
+        rows = [["Sévérité", "Type", "Détail", "Commande"]]
+        for v in data:
+            sev = _safe_str(v.get("severity"))
+            rows.append([
+                Paragraph(f"<para align='center'><b>{sev}</b></para>", self._styles["pill"]),
+                Paragraph(_html_escape(_safe_str(v.get("type"))), self._styles["mono"]),
+                Paragraph(_html_escape(_safe_str(v.get("detail"))[:80]), self._styles["body"]),
+                Paragraph(_html_escape(_safe_str(v.get("command"))[:80]), self._styles["mono"]),
+            ])
+
+        if len(rows) > 1:
+            t  = Table(rows, colWidths=[2.4*cm, 3.5*cm, 6.5*cm, 6.2*cm], repeatRows=1)
+            ts = self._table_style()
+            for i, v in enumerate(data, start=1):
+                col = _sev_col.get(v.get("severity", "LOW"), C_LOW)
+                ts.add("BACKGROUND", (0, i), (0, i), col)
+                ts.add("TEXTCOLOR",  (0, i), (0, i), C_WHITE)
+            t.setStyle(ts)
+            items.append(t)
+        return items
+
+    # ── Section : Collecte Loot ───────────────────────────────────────────────
+    def _build_postex_collect_section(self) -> List[Any]:
+        items = [self._section_title("POST-EXPLOITATION — COLLECTE LOOT")]
+        data    = self.data["collect"] or {}
+        summary = data.get("summary", {})
+
+        items.append(Paragraph(
+            f"Cible &nbsp;·&nbsp; <b>{_esc(summary.get('target', self.target))}</b>"
+            f" &nbsp;|&nbsp; Plateforme &nbsp;·&nbsp; <b>{_esc(summary.get('platform','linux'))}</b>"
+            f" &nbsp;|&nbsp; Éléments collectés &nbsp;·&nbsp; <b>{len(summary.get('collected',[]))}</b>",
+            self._styles["intro"]
+        ))
+        items.append(Spacer(1, 0.25 * cm))
+
+        _LABELS = {
+            "passwd":    "Comptes système (/etc/passwd)",
+            "ssh_keys":  "Clé privée SSH",
+            "auth_keys": "Clés autorisées (authorized_keys)",
+            "crontabs":  "Tâches planifiées (crontab)",
+            "hosts":     "Table de nommage (/etc/hosts)",
+            "resolv":    "Résolution DNS (/etc/resolv.conf)",
+            "mail":      "Boîtes mail détectées",
+            "secrets":   "Secrets en clair (passwords, tokens)",
+        }
+
+        rows = [["Artefact", "Description", "Taille"]]
+        for key in summary.get("collected", []):
+            content = data.get(key, "")
+            if isinstance(content, list):
+                size_str = f"{len(content)} item(s)"
+            else:
+                size_str = f"{len(str(content))} octets"
+            label = _LABELS.get(key, key)
+            rows.append([
+                Paragraph(_html_escape(key), self._styles["mono"]),
+                Paragraph(_html_escape(label), self._styles["body"]),
+                size_str,
+            ])
+
+        if len(rows) > 1:
+            t  = Table(rows, colWidths=[3.5*cm, 11.5*cm, 3.6*cm], repeatRows=1)
+            t.setStyle(self._table_style())
+            items.append(t)
+
+        # Résumé secrets
+        secrets = data.get("secrets", [])
+        if secrets:
+            items.append(Spacer(1, 0.3 * cm))
+            items.append(Paragraph("<b>Secrets détectés en clair</b>", self._styles["subsection"]))
+            srows = [["Type", "Valeur"]]
+            for s in secrets[:20]:
+                srows.append([
+                    Paragraph(_html_escape(_safe_str(s.get("type", "secret"))), self._styles["mono"]),
+                    Paragraph(_html_escape(_safe_str(s.get("value", ""))[:80]), self._styles["mono"]),
+                ])
+            st = Table(srows, colWidths=[4*cm, 14.6*cm], repeatRows=1)
+            st.setStyle(self._table_style())
+            items.append(st)
+
         return items
 
     # ── Helpers visuels ─────────────────────────────────────────────────────

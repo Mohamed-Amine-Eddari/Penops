@@ -377,8 +377,9 @@ class PenopsShell:
 
             vuln_total = 0
             if isinstance(results, dict):
-                for key in ("xss", "sqli", "ssti"):
-                    vuln_total += len(results.get(key, []))
+                vuln_total += results.get("xss",  {}).get("vulnerabilities_found", 0)
+                vuln_total += results.get("sqli", {}).get("vulnerabilities", 0)
+                vuln_total += results.get("ssti", {}).get("vulnerabilities", 0)
             ctx.finish(
                 status="success",
                 summary=f"{vuln_total} vulnérabilité(s) web détectée(s)"
